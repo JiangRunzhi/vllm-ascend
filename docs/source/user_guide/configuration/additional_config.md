@@ -77,7 +77,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `engram_config` | dict | `None` | Engram storage options with an optional `embedded_pool` or `standalone_pool`. Without either pool, preserve the existing local storage path. See <a href="#engram_config">engram_config</a>. |
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
-| `expert_offload_config` | dict | `{}` | MoE expert offload with per-worker capacity and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
+| `expert_offload_config` | dict | `{}` | MoE expert offload with per-worker capacity, optional resident substitution and DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
 
 The details of each configuration option are as follows:
@@ -104,6 +104,7 @@ required. Other distributed runtime combinations remain guarded.
 | `balance_transfers` | bool | `false` | Requires `global_sharded`. Place missing experts on ranks with the fewest new copies this layer, breaking ties by route count and rank. Existing hits stay in place. The default prioritizes route count. |
 | `log_h2h_stats` | bool | `false` | Requires `global_sharded`. Log per-bank H2H time and per-thread minor page faults on each NPU rank at INFO level. Independent of `log_transfer_wait`. |
 | `log_transfer_wait` | bool | `false` | Requires `global_sharded`. Enable cumulative READY wait statistics and INFO logs on EP rank 0 independently of `balance_transfers`. |
+| `resident_substitution` | bool | `false` | During single-worker decode, allow a similarly scored resident expert to serve a miss. Requires `enabled=true` and `host_storage.mode=local`. The 4% band is fixed. |
 | `protected_positions` | int or null | `null` | Leading protected verification positions, including the anchor. Range: `1` through `num_speculative_tokens + 1`. Set together with `suffix_experts` to enable expert-pool routing. |
 | `suffix_experts` | int or null | `null` | Candidates contributed by each restricted verification row, from `0` through the supported router's TopK. Each row still selects TopK experts from the shared pool. |
 
@@ -128,6 +129,35 @@ single-worker offload with native routing:
 ```json
 {"expert_offload_config":{"enabled":true,"num_device_experts":84}}
 ```
+
+**Single-worker resident substitution**
+
+This optional approximation can change model outputs. Add the switch inside
+the existing offload configuration, keeping other settings such as Engram SSD:
+
+```json
+{"expert_offload_config":{"enabled":true,"num_device_experts":54,"resident_substitution":true}}
+```
+
+DeepSeek V4 and V4.1 support eager and FULL_DECODE_ONLY target decode,
+including fixed-width DSpark verification with eager drafting. Graph admission
+still counts all padded rows. For top-6 and five draft tokens, one unpadded
+verification needs at least 36 slots. Prefill, draft layers and full-pool
+fallbacks do not use resident substitution. Distributed offload rejects this switch.
+
+The boundary is the (top-k + 1)th ranking score, clamped to zero. A missing
+expert scoring below 104% of the boundary can be served by an unselected
+resident scoring between 96% and 100% of it. The routing weights stay unchanged.
+The replacement must cover every real row using the missing expert. Cache
+history follows the original routes. Scoring and copying the additional scores
+to the host can offset the savings from fewer weight transfers.
+
+For learned vision-aware routing the scores use the router's text or image
+bias for each token. Hash layers, group selection that excludes experts,
+custom routers and checkpoint-level `expert_substitution` stay exact.
+DSpark verification does not require the optional expert pool below.
+That pool excludes vision-biased routers. If enabled on compatible layers,
+its restricted rows cannot be substituted.
 
 **Topology and capacity contract**
 

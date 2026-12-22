@@ -23,6 +23,8 @@ from vllm_ascend.distributed.expert_transfer.expert_offload_manager import (
 )
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import ExpertMapBuffer, get_manager
 from vllm_ascend.distributed.expert_transfer.lrc_policy import LRCExpertCachePolicy
+from vllm_ascend.distributed.expert_transfer.resident_substitution import ResidentSubstitution
+from vllm_ascend.ops.fused_moe.router.fused_topk_router import AscendFusedTopKRouter
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDSDynamicFusedMoEMethod,
     maybe_normalize_mxfp_scale_layout,
@@ -95,7 +97,8 @@ def _gemm(x, weight, scale, counts):
 
 
 @torch.inference_mode()
-def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch):
+@pytest.mark.parametrize("substitute", [False, True])
+def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch, substitute):
     adapter, store = expert_bundle
     device = torch.device("npu:0")
     torch.npu.set_device(device)
@@ -112,6 +115,7 @@ def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch):
         host_store=store,
         resident=resident,
         slot_to_expert=(0, 1),
+        _uses_dspark_expert_pool=False,
         num_experts=NUM_EXPERTS,
         num_slots=2,
         top_k=1,
@@ -124,6 +128,24 @@ def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch):
         topk_ids_cpu=torch.empty(2, dtype=torch.int32, device="cpu", pin_memory=True),
         mapping=ExpertMapBuffer(NUM_EXPERTS, device),
     )
+    logits = None
+    if substitute:
+        # Route to 5 each time, alternating the near-boundary resident via
+        # V4.1 sentinel ids. A final confident miss must actually load 5.
+        router = AscendFusedTopKRouter(
+            top_k=1,
+            global_num_experts=NUM_EXPERTS,
+            scoring_func="sqrtsoftplus",
+            e_score_correction_bias=torch.tensor([0.20, 0, 0, 0, 0, 0.22], device=device),
+            bias_vl=torch.tensor([0, 0.20, 0, 0, 0, 0.22], device=device),
+            image_sentinel_lo=129264,
+        )
+        logits = torch.zeros((1, NUM_EXPERTS), device=device)
+        input_ids = torch.zeros(1, dtype=torch.int32, device=device)
+        router.substitution_input_ids = input_ids
+        binding.resident_substitution = ResidentSubstitution(router, 0.04, NUM_EXPERTS, 1, 2, device)
+        binding.mapping.update(binding.slot_to_expert)
+        binding._topk_ids_array = binding.topk_ids_cpu.numpy()
     manager.bindings["test"] = binding
     manager.observation_tokens = torch.zeros(1, dtype=torch.int32, device=device)
     ids = torch.zeros((1, 1), dtype=torch.int32, device=device)
@@ -164,16 +186,22 @@ def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch):
         torch.npu.synchronize()
         graph = torch.npu.NPUGraph()
         with torch.npu.graph(graph, stream=capture_stream):
-            physical = binding.prepare_graph(ids, torch.ones_like(ids, dtype=torch.float32))
+            physical = binding.prepare_graph(ids, torch.ones_like(ids, dtype=torch.float32), router_logits=logits)
             counts = (torch.arange(2, device=device) >= physical.reshape(-1)[0]).to(torch.int64)
             gate, up = forward(resident["w13_weight"], resident["w13_weight_scale"], x, counts).chunk(2, -1)
             hidden = torch.nn.functional.silu(gate) * up
             output = forward(resident["w2_weight"], resident["w2_weight_scale"], hidden, counts)
-        for expert_id in (5, 3, 1, 4, 5):
+        for expert_id in ((0, 1, 0, 1, 5) if substitute else (5, 3, 1, 4, 5)):
             manager.prepare_cache_observation(1, has_prefill=False)
-            ids.fill_(expert_id)
+            ids.fill_(5 if substitute else expert_id)
+            if substitute:
+                input_ids.fill_(129264 if expert_id == 1 else 0)
+                if expert_id == 5:
+                    logits[:, 5].fill_(1.0)
             graph.replay()  # Replay on the default stream, not capture_stream.
             torch.npu.current_stream().synchronize()
+            if substitute and expert_id != 5:
+                assert binding.slot_to_expert == (0, 1)
             expected_counts = [int(i >= expert_id) for i in range(NUM_EXPERTS)]
             gate, up = _gemm(x, full["w13_weight"], full["w13_weight_scale"], expected_counts).chunk(2, -1)
             expected = _gemm(

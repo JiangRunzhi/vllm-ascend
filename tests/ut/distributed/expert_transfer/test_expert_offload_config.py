@@ -92,6 +92,22 @@ def make_configs():
     return vc, ac
 
 
+def test_the_substitution_switch_needs_offload_and_defaults_off():
+    assert ExpertOffloadConfig().resident_substitution is False
+    config = ExpertOffloadConfig(enabled=True, num_device_experts=4, resident_substitution=True)
+    assert config.resident_substitution is True
+    lax = TypeAdapter(ExpertOffloadConfig).validate_python(
+        {"enabled": "true", "num_device_experts": "4", "resident_substitution": "true"}
+    )
+    assert lax.resident_substitution is True
+    for options in (
+        {"enabled": False, "resident_substitution": True},
+        {"enabled": True, "num_device_experts": 4, "resident_substitution": 0.04},
+    ):
+        with pytest.raises(ValueError):
+            ExpertOffloadConfig(**options)
+
+
 @pytest.mark.parametrize(
     "options", [{"enabled": True, "num_device_experts": 4}, {"enabled": "true", "num_device_experts": "4"}]
 )
@@ -325,6 +341,8 @@ def test_pool_validation_runs_during_config_derivation():
         ("cache_router_weight", 0.3),
         ("cache_age_weight", 0.01),
         ("cache_stats_log_interval", 0),
+        ("substitution_band", 0.04),
+        ("resident_substitution_threshold", 0.04),
     ],
 )
 def test_cache_tuning_is_not_public_config(field, value):
@@ -363,6 +381,34 @@ def test_transfer_wait_requires_global_shards_and_valid_bool():
         ExpertOffloadConfig(
             enabled=True, num_device_experts=2, host_storage={"mode": "global_sharded"}, log_transfer_wait="invalid"
         )
+
+
+def test_substitution_rejects_global_shards():
+    with pytest.raises(ValueError, match="resident_substitution"):
+        ExpertOffloadConfig(
+            enabled=True, num_device_experts=32, resident_substitution=True, host_storage={"mode": "global_sharded"}
+        )
+
+
+@pytest.mark.parametrize("v41", [False, True])
+@pytest.mark.parametrize("graph", [False, True])
+@pytest.mark.parametrize("dspark", [False, True])
+def test_local_resident_substitution(v41, graph, dspark):
+    from vllm.config.compilation import CompilationMode, CUDAGraphMode
+
+    _, vc, ac = make_pool_configs(method="dspark" if dspark else None)
+    vc.model_config.hf_text_config.model_type = "deepseek_v41_text" if v41 else "deepseek_v4"
+    if v41:
+        vc.load_config.load_format = "ascend_engram_ssd"
+        ac.engram_ssd = SimpleNamespace(enabled=True)
+        if dspark:
+            vc.speculative_config.draft_model_config.hf_config = SimpleNamespace(
+                model_type="deepseek_v41", architectures=["DeepseekV41DSparkModel"]
+            )
+    vc.model_config.enforce_eager = not graph
+    vc.compilation_config = SimpleNamespace(mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
+    config = ExpertOffloadConfig(enabled=True, num_device_experts=54, resident_substitution=True)
+    validate_expert_offload_config(config, vc, ac)
 
 
 def make_global_config(slots=32):

@@ -35,6 +35,11 @@ DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID = 129257
 DEEPSEEK_V4_IMAGE_SENTINEL_COUNT = 5
 
 
+def _image_rows(input_ids: torch.Tensor, image_sentinel_lo: int) -> torch.Tensor:
+    image_hi = image_sentinel_lo + DEEPSEEK_V4_IMAGE_SENTINEL_COUNT
+    return (input_ids >= image_sentinel_lo) & (input_ids < image_hi)
+
+
 def select_deepseek_v4_vision_experts(
     router_logits: torch.Tensor,
     input_ids: torch.Tensor,
@@ -54,8 +59,7 @@ def select_deepseek_v4_vision_experts(
     checkpoint's ``bias_vl`` with the sqrt-softplus router scores.
     """
     scores = torch.nn.functional.softplus(router_logits).sqrt()
-    image_hi = image_sentinel_lo + DEEPSEEK_V4_IMAGE_SENTINEL_COUNT
-    image_mask = (input_ids >= image_sentinel_lo) & (input_ids < image_hi)
+    image_mask = _image_rows(input_ids, image_sentinel_lo)
     row_bias = torch.where(
         image_mask.unsqueeze(-1),
         bias_vl.to(scores.dtype).unsqueeze(0),
@@ -129,6 +133,15 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
         self._use_gating_top_k_with_map: bool | None = None
         self.routing_input_ids_buffer: torch.Tensor | None = None
         self.is_routing_input_ids_producer = False
+        self.capture_substitution_ids = False
+        self.substitution_input_ids: torch.Tensor | None = None
+
+    def substitution_image_mask(self, rows: int) -> torch.Tensor:
+        """Use the native router's aligned ids, without repeating its communication."""
+        ids = self.substitution_input_ids
+        if ids is None or ids.ndim != 1 or ids.shape[0] != rows:
+            raise ValueError("vision substitution needs one aligned input id per router row")
+        return _image_rows(ids, self.image_sentinel_lo)
 
     def _prepare_routing_input_ids(self, input_ids: torch.Tensor, num_tokens: int) -> torch.Tensor:
         comm_type = _EXTRA_CTX.moe_comm_type
@@ -248,6 +261,8 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
                 if input_ids is None:
                     raise ValueError("DeepSeek V4 vision/hash MoE routing requires input_ids.")
                 input_ids = self._prepare_routing_input_ids(input_ids, router_logits.shape[0])
+                if self.capture_substitution_ids:
+                    self.substitution_input_ids = input_ids
                 tid2eid_ones = self.tid2eid.to(torch.int32) if self.tid2eid is not None else None
             else:
                 input_ids = None

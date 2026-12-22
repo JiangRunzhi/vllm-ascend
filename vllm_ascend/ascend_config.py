@@ -667,6 +667,8 @@ class ExpertOffloadConfig:
     # Protected positions include the anchor; suffix experts may be zero.
     protected_positions: int | None = None
     suffix_experts: int | None = None
+    # Decode only, with the fixed resident substitution band.
+    resident_substitution: bool = False
     balance_transfers: bool = False
     log_transfer_wait: bool = False
     log_h2h_stats: bool = Field(default=False, strict=True)
@@ -677,6 +679,10 @@ class ExpertOffloadConfig:
     def _validate_capacity(self):
         if self.enabled and self.num_device_experts is None:
             raise ValueError("expert_offload_config.num_device_experts is required when enabled")
+        if self.resident_substitution and not self.enabled:
+            raise ValueError("expert_offload_config.resident_substitution requires expert_offload_config.enabled")
+        if self.resident_substitution and self.host_storage.mode != "local":
+            raise ValueError("expert_offload_config.resident_substitution requires single-worker local Host storage")
         if self.log_h2h_stats and self.host_storage.mode != "global_sharded":
             raise ValueError("expert_offload_config.log_h2h_stats requires global_sharded Host storage")
         if self.log_transfer_wait and self.host_storage.mode != "global_sharded":

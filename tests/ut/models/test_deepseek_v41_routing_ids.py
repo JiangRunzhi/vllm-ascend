@@ -30,6 +30,7 @@ def _router(*, hash_routing=True, vision=False):
 
 @pytest.fixture(autouse=True)
 def _mock_moe_config(monkeypatch):
+    monkeypatch.setattr(afc, "get_ascend_config", lambda: SimpleNamespace(expert_offload_config=None))
     monkeypatch.setattr(afc, "is_moe_model", lambda _: True)
     monkeypatch.setattr(afc, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A2))
 

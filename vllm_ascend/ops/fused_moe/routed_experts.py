@@ -431,6 +431,8 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         self.global_redundant_expert_num: int = 0
         self.ascend_pertoken_scale: torch.Tensor | None = None
         self.ascend_mc2_mask: torch.Tensor | None = None
+        # Expert offload substitution ranks all experts, so it reads the gate's own logits.
+        self.ascend_router_logits: torch.Tensor | None = None
         self.return_with_event = False
 
         runner_type = getattr(vllm_config.model_config, "runner_type", None)
@@ -625,15 +627,16 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         pertoken_scale = prepare_output.pertoken_scale
         if self.router is None:
             raise RuntimeError("AscendRoutedExperts requires a router for expert selection.")
-        topk_weights, topk_ids = self._select_experts(
-            hidden_states=hidden_states,
-            router_logits=router_logits,
-            enable_force_load_balance=enable_force_load_balance,
-            input_ids=input_ids,
-        )
-        self.ascend_pertoken_scale = pertoken_scale
-        self.ascend_mc2_mask = mc2_mask
         try:
+            topk_weights, topk_ids = self._select_experts(
+                hidden_states=hidden_states,
+                router_logits=router_logits,
+                enable_force_load_balance=enable_force_load_balance,
+                input_ids=input_ids,
+            )
+            self.ascend_pertoken_scale = pertoken_scale
+            self.ascend_mc2_mask = mc2_mask
+            self.ascend_router_logits = router_logits
             fused_experts_results: FusedExpertsResult = self.quant_method.apply(
                 layer=self,
                 x=hidden_states,
@@ -645,6 +648,9 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         finally:
             self.ascend_pertoken_scale = None
             self.ascend_mc2_mask = None
+            self.ascend_router_logits = None
+            if getattr(self.router, "capture_substitution_ids", False):
+                self.router.substitution_input_ids = None
 
         eplb_state = self.router.eplb_state
         if eplb_state is not None:

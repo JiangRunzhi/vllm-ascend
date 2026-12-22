@@ -74,6 +74,8 @@ def expert_factory(load_hook_class, monkeypatch):
         experts_per_bank=2,
         model_id="test-model",
         layer_name="model.layers.0.mlp.experts",
+        router=None,
+        resident_substitution=False,
         **cache_options,
     ):
         is_fp8 = kind == "mxfp8"
@@ -115,6 +117,7 @@ def expert_factory(load_hook_class, monkeypatch):
         local_experts = experts // ep_size
         layer.layer_name, layer.local_num_experts = layer_name, local_experts
         layer.top_k, layer.activation = top_k, "silu"
+        layer.router = router
         layer.global_num_experts = experts
         layer.expert_map_manager = SimpleNamespace(
             ep_size=ep_size, ep_rank=ep_rank, global_num_experts=experts, local_num_experts=local_experts,
@@ -133,6 +136,7 @@ def expert_factory(load_hook_class, monkeypatch):
             ExpertOffloadConfig(
                 enabled=True,
                 num_device_experts=slots,
+                resident_substitution=resident_substitution,
                 balance_transfers=balance_transfers,
                 log_transfer_wait=log_transfer_wait,
                 log_h2h_stats=log_h2h_stats,
@@ -150,7 +154,8 @@ def expert_factory(load_hook_class, monkeypatch):
             for local_row in range(local_experts):
                 expert_id = ep_rank * local_experts + local_row
                 value = 120 + expert_id if name.endswith("_scale") else expert_id + 1
-                param.data[local_row].fill_(value)
+                # Large expert vocabularies exceed the range of the synthetic byte weights.
+                param.data[local_row].fill_(value % 256)
         return layer, scheme
 
     return make
