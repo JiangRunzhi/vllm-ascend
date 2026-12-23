@@ -57,9 +57,7 @@ EXPERT_TOKEN_NUMS_TYPE_COUNT = 1
 
 
 def _get_expert_token_nums_type(token_dispatch_input: MoETokenDispatchInput) -> int:
-    # grouped_matmul_swiglu_quant_v2 consumes per-expert counts; existing
-    # MC2 grouped-matmul paths consume prefix sums.
-    if token_dispatch_input.quant.use_w4a8_per_channel_gmm_swiglu:
+    if token_dispatch_input.quant.mc2_uses_token_counts:
         return EXPERT_TOKEN_NUMS_TYPE_COUNT
     return EXPERT_TOKEN_NUMS_TYPE_CUMSUM
 
@@ -168,7 +166,7 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         if comm_quant_mode is not None:
             quant_mode = comm_quant_mode
         elif token_dispatch_input.quant.dispatch_with_quant:
-            quant_mode = 4 if self.need_shared_expert_args and token_dispatch_input.quant.is_mxfp else 2
+            quant_mode = 4 if self.need_shared_expert_args and token_dispatch_input.quant.uses_mxfp_act_dispatch else 2
         else:
             quant_mode = 0
         self.moe_expert_num = len(expert_map) + global_redundant_expert_num
@@ -204,7 +202,7 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         # Only dispatch-enabled MXFP paths pass y_dtype through MC2.
         if (
             self.need_shared_expert_args
-            and (token_dispatch_input.quant.is_mxfp or token_dispatch_input.quant.is_fp8)
+            and (token_dispatch_input.quant.uses_mxfp_act_dispatch or token_dispatch_input.quant.is_fp8)
             and token_dispatch_input.quant.dispatch_with_quant
         ):
             y_dtype = torch.float8_e4m3fn
@@ -273,11 +271,13 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
 
         assert expert_map is not None
         # NOTE: quant_mode differs by quant features:
-        # - additional_config.combine_quant_mode, when non-zero, forces quant_mode
-        #   to that value regardless of quant_type
+        # - additional_config.combine_quant_mode overrides the default for
+        #   schemes that support quantized combine.
         # - A5 MXFP communication uses quant_mode=4 only for W8A8MXFP currently.
         combine_quant_mode = get_ascend_config().combine_quant_mode
-        if combine_quant_mode:
+        if not combine_metadata.quant.supports_mc2_combine_quant:
+            quant_mode = 0
+        elif combine_quant_mode:
             quant_mode = combine_quant_mode
         elif comm_quant_mode is not None:
             quant_mode = comm_quant_mode
@@ -360,7 +360,7 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
                 dynamic_scale=dynamic_scale,
             )
             with_quant = False
-        is_mxfp = token_dispatch_input.quant.is_mxfp
+        use_mxfp_dispatch = token_dispatch_input.quant.uses_mxfp_act_dispatch
         hidden_states = token_dispatch_input.hidden_states
         topk_weights = token_dispatch_input.topk_weights
         topk_ids = token_dispatch_input.topk_ids
@@ -372,16 +372,6 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         )
         global_redundant_expert_num = token_dispatch_input.routing.global_redundant_expert_num
         restore_shape = hidden_states.shape
-        # Fuse the first dynamic quant of moe_mlp into initrouting when
-        # dispatch_with_quant is on but got a None dynamic_scale.
-        if with_quant and dynamic_scale is None:
-            if quant_type == QuantType.W4A4MXFP:
-                quant_mode = 9
-            else:
-                quant_mode = 3 if is_mxfp else 1
-        else:
-            quant_mode = -1
-
         num_tokens = hidden_states.shape[:-1].numel()
         apply_router_weight_on_input = token_dispatch_input.routing.apply_router_weight_on_input
         if apply_router_weight_on_input:
@@ -389,6 +379,33 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             _, topk = topk_weights.shape
             assert topk == 1, "Only support topk=1 when `apply_router_weight_on_input` is True"
             hidden_states = hidden_states * topk_weights.to(hidden_states.dtype)
+        if (
+            with_quant
+            and dynamic_scale is None
+            and quant_type == QuantType.W8A8MXFP
+            and get_dynamic_mx_quant_scale_alg() == DynamicMXQuantScaleAlg.CEIL
+        ):
+            # init_routing's fused quantizer does not expose scale_alg.
+            hidden_states, dynamic_scale = torch_npu.npu_dynamic_mx_quant(
+                hidden_states, dst_type=torch.float8_e4m3fn, scale_alg=DynamicMXQuantScaleAlg.CEIL
+            )
+        # Fuse the first dynamic quant of moe_mlp into initrouting when
+        # dispatch_with_quant is on but got a None dynamic_scale.
+        if with_quant and dynamic_scale is None:
+            if quant_type == QuantType.W4A4MXFP:
+                # Packed FP4 makes GMM2 return BF16. Mode 9 only supports MAX_EXPONENT.
+                with_quant = (
+                    expert_map is None
+                    and hidden_states.dtype == torch.bfloat16
+                    and hidden_states.numel() * self.top_k >= _MIN_MXFP4_ROUTING_ELEMENTS
+                    and get_dynamic_mx_quant_scale_alg() == DynamicMXQuantScaleAlg.MAX_EXPONENT
+                )
+                quant_mode = 9 if with_quant else -1
+            else:
+                quant_mode = 3 if use_mxfp_dispatch else 1
+        else:
+            quant_mode = -1
+
         if expert_map is not None:
             global_num_experts = len(expert_map) + global_redundant_expert_num
             mask = expert_map[topk_ids] != -1
@@ -486,7 +503,7 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
         self,
         token_dispatch_input: MoETokenDispatchInput,
     ):
-        use_mxfp_quant = token_dispatch_input.quant.is_mxfp
+        use_mxfp_quant = token_dispatch_input.quant.uses_mxfp_act_dispatch
         with_quant = (
             token_dispatch_input.quant.dispatch_with_quant
             and token_dispatch_input.quant.quant_type != QuantType.W4A8MXFP

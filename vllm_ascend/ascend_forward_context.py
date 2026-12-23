@@ -327,9 +327,10 @@ def set_mc2_mask(vllm_config, device):
     if _reserved_mc2_mask is not None:
         return
     if is_moe_model(vllm_config):
-        _reserved_mc2_mask = torch.zeros(
-            vllm_config.scheduler_config.max_num_batched_tokens, dtype=torch.bool, device=device
-        )
+        max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        tp_size = vllm_config.parallel_config.tensor_parallel_size
+        max_tokens += -max_tokens % tp_size
+        _reserved_mc2_mask = torch.zeros(max_tokens, dtype=torch.bool, device=device)
     else:
         _reserved_mc2_mask = None
 
@@ -405,6 +406,12 @@ def _select_capacity_and_world_size_moe_comm_method(
     if world_size <= num_experts_per_tok:
         return MoECommType.ALLGATHER
     return MoECommType.ALLTOALL
+
+
+def get_allowed_moe_comm_types(vllm_config: VllmConfig | None) -> frozenset[MoECommType] | None:
+    quant_config = getattr(vllm_config, "quant_config", None)
+    getter = getattr(quant_config, "get_allowed_moe_comm_types", None)
+    return getter(vllm_config) if callable(getter) else None
 
 
 _MOE_COMM_SELECTORS = {
@@ -541,6 +548,17 @@ def select_moe_comm_method(
                 moe_comm_type.name,
                 _reason,
             )
+        # MC2 and FusedMC2 lack the routed expert LoRA hooks.
+        moe_comm_type = MoECommType.ALLGATHER if full_graph else MoECommType.ALLTOALL
+    elif not is_draft_model and (allowed := get_allowed_moe_comm_types(vllm_config)) is not None:
+        moe_comm_type = MoECommType.ALLGATHER
+        if (
+            MoECommType.MC2 in allowed
+            and num_tokens is not None
+            and mc2_tokens_capacity is not None
+            and 0 < num_tokens <= mc2_tokens_capacity
+        ):
+            moe_comm_type = MoECommType.MC2
     elif moe_comm_policy is MoECommPolicy.ALLGATHER:
         moe_comm_type = MoECommType.ALLGATHER
     else:

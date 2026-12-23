@@ -45,6 +45,7 @@ from .base import (
 )
 from .kv_cache import AscendFAQuantAttentionMethod
 from .registry import get_scheme_class, register_scheme
+from .w2a8 import AscendW2A8FusedMoEMethod
 from .w4a4 import (
     AscendW4A4FlatQuantDynamicLinearMethod,
     AscendW4A4LaosDynamicLinearMethod,
@@ -108,6 +109,7 @@ __all__ = [
     "is_mx_quant_type",
     "resolve_block_scales",
     # Scheme classes
+    "AscendW2A8FusedMoEMethod",
     "AscendW8A8LinearMethod",
     "AscendW8A8DynamicLinearMethod",
     "AscendW8A8DynamicFusedMoEMethod",
