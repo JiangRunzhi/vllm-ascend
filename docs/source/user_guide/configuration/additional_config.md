@@ -104,6 +104,7 @@ required. Other distributed runtime combinations remain guarded.
 | `balance_transfers` | bool | `false` | Requires `global_sharded`. Place missing experts on ranks with the fewest new copies this layer, breaking ties by route count and rank. Existing hits stay in place. The default prioritizes route count. |
 | `log_h2h_stats` | bool | `false` | Requires `global_sharded`. Log per-bank H2H time and per-thread minor page faults on each NPU rank at INFO level. Independent of `log_transfer_wait`. |
 | `log_transfer_wait` | bool | `false` | Requires `global_sharded`. Enable cumulative READY wait statistics and INFO logs on EP rank 0 independently of `balance_transfers`. |
+| `enable_eager_split` | bool | `false` | Split single-worker eager decode into at most four contiguous groups when this saves host-to-device expert copies. Requires `enabled=true` and `host_storage.mode=local`. |
 | `resident_substitution` | bool | `false` | During single-worker decode, allow a similarly scored resident expert to serve a miss. Requires `enabled=true` and `host_storage.mode=local`. The 4% band is fixed. |
 | `protected_positions` | int or null | `null` | Leading protected verification positions, including the anchor. Range: `1` through `num_speculative_tokens + 1`. Set together with `suffix_experts` to enable expert-pool routing. |
 | `suffix_experts` | int or null | `null` | Candidates contributed by each restricted verification row, from `0` through the supported router's TopK. Each row still selects TopK experts from the shared pool. |
@@ -129,6 +130,21 @@ single-worker offload with native routing:
 ```json
 {"expert_offload_config":{"enabled":true,"num_device_experts":84}}
 ```
+
+**Single-worker eager decode splitting**
+
+To enable splitting, add `enable_eager_split` to the existing `--additional-config` JSON.
+
+```json
+{"expert_offload_config":{"enabled":true,"num_device_experts":32,"enable_eager_split":true}}
+```
+
+If the full layer is already in the pool, decode reuses it. Otherwise, when the
+routed experts exceed the resident slots, each group runs its original routes
+in token order. The planner falls back to the full layer if it needs more than
+four groups or would load at least as many experts as a full refill, including
+repeated loads. Prefill and ACLGraph replay are unchanged. Omit the key or set
+it to `false` to keep the original resident-first path with full-layer fallback.
 
 **Single-worker resident substitution**
 

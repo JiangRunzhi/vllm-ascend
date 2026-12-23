@@ -669,6 +669,7 @@ class ExpertOffloadConfig:
     suffix_experts: int | None = None
     # Decode only, with the fixed resident substitution band.
     resident_substitution: bool = False
+    enable_eager_split: bool = Field(default=False, strict=True)
     balance_transfers: bool = False
     log_transfer_wait: bool = False
     log_h2h_stats: bool = Field(default=False, strict=True)
@@ -679,6 +680,8 @@ class ExpertOffloadConfig:
     def _validate_capacity(self):
         if self.enabled and self.num_device_experts is None:
             raise ValueError("expert_offload_config.num_device_experts is required when enabled")
+        if self.enable_eager_split and (not self.enabled or self.host_storage.mode != "local"):
+            raise ValueError("expert_offload_config.enable_eager_split requires enabled local offload")
         if self.resident_substitution and not self.enabled:
             raise ValueError("expert_offload_config.resident_substitution requires expert_offload_config.enabled")
         if self.resident_substitution and self.host_storage.mode != "local":

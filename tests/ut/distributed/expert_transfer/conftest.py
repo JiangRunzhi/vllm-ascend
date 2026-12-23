@@ -76,6 +76,7 @@ def expert_factory(load_hook_class, monkeypatch):
         layer_name="model.layers.0.mlp.experts",
         router=None,
         resident_substitution=False,
+        enable_eager_split=False,
         **cache_options,
     ):
         is_fp8 = kind == "mxfp8"
@@ -137,6 +138,7 @@ def expert_factory(load_hook_class, monkeypatch):
                 enabled=True,
                 num_device_experts=slots,
                 resident_substitution=resident_substitution,
+                enable_eager_split=enable_eager_split,
                 balance_transfers=balance_transfers,
                 log_transfer_wait=log_transfer_wait,
                 log_h2h_stats=log_h2h_stats,

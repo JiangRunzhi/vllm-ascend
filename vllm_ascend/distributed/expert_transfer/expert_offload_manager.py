@@ -16,6 +16,7 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
+from .decode_groups import plan_eager_split
 from .expert_offload_config import ExpertOffloadTopology, validate_expert_offload_layer
 from .expert_offload_utils import ExpertMapBuffer, ExpertWeightView, PreparedExpertTensor, forward_scope
 from .expert_weight_transfer import TorchExpertTransfer
@@ -264,6 +265,7 @@ class LayerOffloadBinding:
         self.num_experts = self.owner_layout.num_experts
         self.num_owned_experts = self.owner_layout.num_owned_experts
         self.num_slots = expert_offload_config.num_device_experts
+        self.enable_eager_split = expert_offload_config.enable_eager_split
         self.balance_transfers = expert_offload_config.balance_transfers
         self.log_transfer_wait = expert_offload_config.log_transfer_wait
         self.log_h2h_stats = expert_offload_config.log_h2h_stats
@@ -378,7 +380,7 @@ class LayerOffloadBinding:
                 self.mapping.update(initial_experts)
                 self._topk_ids_array = self.topk_ids_cpu.numpy()
 
-    def prepare(self, layer, topk_ids, topk_weights=None, *, use_mc2=False):
+    def prepare(self, layer, topk_ids, topk_weights=None, *, use_mc2=False, allow_split=False):
         if self.owner_layout.ep_size > 1:
             if self.manager is None or self.manager.eager_coordinator is None:
                 raise NotImplementedError("distributed expert dispatch requires an initialized eager coordinator")
@@ -407,6 +409,8 @@ class LayerOffloadBinding:
                 manager.get_comm(self, layer.moe_config, self.num_slots),
             )
         if not manager.has_prefill:
+            allow_split = allow_split and self.enable_eager_split
+            pool_hit = allow_split and self in manager.full_pool.owners
             num_tokens = manager.num_observed_tokens
             # Staged ahead of the blocking route copy below, which is the fence that makes it
             # readable, and only for a step that will read it: a warmup or dummy forward reports
@@ -414,25 +418,36 @@ class LayerOffloadBinding:
             # pinned buffer to answer a question this step does not ask.
             scores = (
                 substitution.stage_eager_scores(router_logits, num_tokens)
-                if substitution is not None and num_tokens
+                if substitution is not None and num_tokens and not pool_hit
                 else None
             )
-            # Only resident selection needs routes on the CPU; prefill loads all experts.
-            ids_cpu = topk_ids.detach().to(device="cpu", dtype=torch.long, copy=scores is not None)
-            selected_expert_ids = set(ids_cpu.reshape(-1).tolist())
             observed = None
+            rows = None
+            if num_tokens or not pool_hit:
+                ids_cpu = topk_ids.detach().to(device="cpu", dtype=torch.long, copy=scores is not None)
+                if allow_split:
+                    rows = ids_cpu.tolist()
             if num_tokens:
                 scores_cpu = None
                 if self.lrc.router_weight:
                     if topk_weights is None:
                         raise ValueError("LRC router hotness requires topk_weights")
-                    scores_cpu = topk_weights.detach().to(device="cpu", dtype=torch.float32)
+                    weights = topk_weights[:num_tokens] if allow_split else topk_weights
+                    scores_cpu = weights.detach().to(device="cpu", dtype=torch.float32)
                 observed = self.lrc.observe(
                     0,
-                    ids_cpu[:num_tokens].tolist(),
+                    rows[:num_tokens] if rows is not None else ids_cpu[:num_tokens].tolist(),
                     None if scores_cpu is None else scores_cpu[:num_tokens].tolist(),
                 )
-            if len(selected_expert_ids) <= self.num_slots:
+            if pool_hit:
+                selected_expert_ids = set()
+            elif rows is None:
+                selected_expert_ids = set(ids_cpu.reshape(-1).tolist())
+            else:
+                selected_expert_ids = (
+                    observed if observed is not None and num_tokens == len(rows) else set().union(*rows)
+                )
+            if not pool_hit and len(selected_expert_ids) <= self.num_slots:
                 # Classify only the rows a request produced. A padded step carries rows no
                 # request asked for, and their scores would otherwise veto a real row's
                 # substitution. A row slice of the routes stays contiguous, so the rewrite still
@@ -466,7 +481,17 @@ class LayerOffloadBinding:
                     topk_weights,
                     manager.get_comm(self, layer.moe_config, self.num_slots),
                 )
-        # Prefill and decode batches exceeding resident capacity use all experts.
+            if rows is not None and not pool_hit:
+                previous = self.slot_to_expert
+                budget = self.num_experts - self.num_slots
+                # Every nonresident expert must be loaded at least once.
+                if len(selected_expert_ids.difference(previous)) < budget:
+                    plan = plan_eager_split(rows, previous, self.lrc, budget)
+                    if plan is not None:
+                        loads = sum(len(t.loads) for t in plan.transfers)
+                        self.record_cache_stats(observed, previous, loads, selected_expert_ids)
+                        return plan
+        # Even a pool hit must join pending graph callbacks and prefetch streams.
         full_weights, host_loads = manager.full_pool.load_layer(self)
         if not manager.has_prefill:
             self.record_cache_stats(observed, self.slot_to_expert, host_loads, selected_expert_ids, full_pool=True)

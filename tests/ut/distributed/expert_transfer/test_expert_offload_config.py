@@ -92,6 +92,18 @@ def make_configs():
     return vc, ac
 
 
+def test_eager_split_requires_enabled_local_offload():
+    assert not ExpertOffloadConfig().enable_eager_split
+    local = {"enabled": True, "num_device_experts": 4}
+    for options in (
+        {"enable_eager_split": True},
+        {**local, "enable_eager_split": "false"},
+        {**local, "enable_eager_split": True, "host_storage": {"mode": "global_sharded"}},
+    ):
+        with pytest.raises(ValueError, match="enable_eager_split"):
+            ExpertOffloadConfig(**options)
+
+
 def test_the_substitution_switch_needs_offload_and_defaults_off():
     assert ExpertOffloadConfig().resident_substitution is False
     config = ExpertOffloadConfig(enabled=True, num_device_experts=4, resident_substitution=True)

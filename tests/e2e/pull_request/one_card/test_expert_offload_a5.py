@@ -15,15 +15,18 @@ from transformers import Qwen3MoeConfig
 from vllm import LLM, SamplingParams
 from vllm.config import VllmConfig, set_current_vllm_config
 
+from vllm_ascend.distributed.expert_transfer import expert_offload_method
 from vllm_ascend.distributed.expert_transfer.expert_offload_manager import (
     ExpertOffloadManager,
     HostExpertStore,
     LayerOffloadBinding,
     MXFPExpertAdapter,
 )
+from vllm_ascend.distributed.expert_transfer.expert_offload_method import ExpertOffloadMoEMethod
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import ExpertMapBuffer, get_manager
 from vllm_ascend.distributed.expert_transfer.lrc_policy import LRCExpertCachePolicy
 from vllm_ascend.distributed.expert_transfer.resident_substitution import ResidentSubstitution
+from vllm_ascend.ops.fused_moe.moe_comm_method import FusedExpertsResult
 from vllm_ascend.ops.fused_moe.router.fused_topk_router import AscendFusedTopKRouter
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDSDynamicFusedMoEMethod,
@@ -88,7 +91,7 @@ def _gemm(x, weight, scale, counts):
         per_token_scale_dtype=torch_npu.float8_e8m0fnu,
         split_item=2,
         group_type=0,
-        group_list=torch.tensor(counts, dtype=torch.int64, device=x.device),
+        group_list=torch.as_tensor(counts, dtype=torch.int64, device=x.device),
         group_list_type=0,
         x_dtype=torch.float8_e4m3fn,
         weight_dtype=torch_npu.float4_e2m1fn_x2,
@@ -97,15 +100,14 @@ def _gemm(x, weight, scale, counts):
 
 
 @torch.inference_mode()
-@pytest.mark.parametrize("substitute", [False, True])
-def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch, substitute):
+def _setup_binding(expert_bundle, slots):
     adapter, store = expert_bundle
     device = torch.device("npu:0")
     torch.npu.set_device(device)
     manager = ExpertOffloadManager()
     manager.device = device
     manager.graph_load_stream = torch.npu.Stream(device=device)
-    resident = adapter.load_experts(store, [0, 1], device)
+    resident = adapter.load_experts(store, range(slots), device)
     binding = object.__new__(LayerOffloadBinding)
     binding.__dict__.update(
         manager=manager,
@@ -114,13 +116,13 @@ def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch, substitut
         adapter=adapter,
         host_store=store,
         resident=resident,
-        slot_to_expert=(0, 1),
+        slot_to_expert=tuple(range(slots)),
         _uses_dspark_expert_pool=False,
         num_experts=NUM_EXPERTS,
-        num_slots=2,
+        num_slots=slots,
         top_k=1,
         layer_name="test",
-        lrc=LRCExpertCachePolicy(num_layers=1, num_experts=NUM_EXPERTS, cache_size=2, topk=1),
+        lrc=LRCExpertCachePolicy(num_layers=1, num_experts=NUM_EXPERTS, cache_size=slots, topk=1),
         topk_weights_cpu=torch.empty(2, dtype=torch.float32, device="cpu", pin_memory=True),
         observation_tokens_cpu=torch.empty(1, dtype=torch.int32, device="cpu", pin_memory=True),
         cache_stats_log_interval=0,
@@ -128,6 +130,22 @@ def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch, substitut
         topk_ids_cpu=torch.empty(2, dtype=torch.int32, device="cpu", pin_memory=True),
         mapping=ExpertMapBuffer(NUM_EXPERTS, device),
     )
+    manager.bindings["test"] = binding
+    manager.observation_tokens = torch.zeros(1, dtype=torch.int32, device=device)
+    full = adapter.load_experts(store, range(NUM_EXPERTS), device)
+    store.convert_to_native_layout(adapter, device)
+
+    return binding, full
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("substitute", [False, True])
+def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch, substitute):
+    binding, full = _setup_binding(expert_bundle, 2)
+    adapter, manager, device, resident = binding.adapter, binding.manager, binding.device, binding.resident
+    ids = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    x = torch.randn(1, HIDDEN_SIZE, generator=torch.Generator().manual_seed(7)).to(device, dtype=torch.bfloat16)
+
     logits = None
     if substitute:
         # Route to 5 each time, alternating the near-boundary resident via
@@ -146,12 +164,6 @@ def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch, substitut
         binding.resident_substitution = ResidentSubstitution(router, 0.04, NUM_EXPERTS, 1, 2, device)
         binding.mapping.update(binding.slot_to_expert)
         binding._topk_ids_array = binding.topk_ids_cpu.numpy()
-    manager.bindings["test"] = binding
-    manager.observation_tokens = torch.zeros(1, dtype=torch.int32, device=device)
-    ids = torch.zeros((1, 1), dtype=torch.int32, device=device)
-    x = torch.randn(1, HIDDEN_SIZE, generator=torch.Generator().manual_seed(7)).to(device, dtype=torch.bfloat16)
-    full = adapter.load_experts(store, range(NUM_EXPERTS), device)
-    store.convert_to_native_layout(adapter, device)
 
     def forbidden_conversion(*args):
         raise AssertionError("graph replay must not format-cast")
@@ -162,24 +174,6 @@ def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch, substitut
     with torch.npu.stream(capture_stream):
         manager.capture_stream(None)
 
-    def forward(weights, scale, hidden, counts):
-        quantized, token_scale = torch_npu.npu_dynamic_mx_quant(hidden, dst_type=torch.float8_e4m3fn)
-        return torch_npu.npu_grouped_matmul(
-            x=[quantized],
-            weight=[weights],
-            scale=None,
-            antiquant_scale=[scale],
-            per_token_scale=[maybe_normalize_mxfp_scale_layout(token_scale)],
-            per_token_scale_dtype=torch_npu.float8_e8m0fnu,
-            split_item=2,
-            group_type=0,
-            group_list=counts,
-            group_list_type=0,
-            x_dtype=torch.float8_e4m3fn,
-            weight_dtype=torch_npu.float4_e2m1fn_x2,
-            output_dtype=torch.bfloat16,
-        )[0]
-
     try:
         # Initialize kernel/workspace paths before capture.
         _gemm(x, resident["w13_weight"], resident["w13_weight_scale"], [1, 1])
@@ -188,10 +182,10 @@ def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch, substitut
         with torch.npu.graph(graph, stream=capture_stream):
             physical = binding.prepare_graph(ids, torch.ones_like(ids, dtype=torch.float32), router_logits=logits)
             counts = (torch.arange(2, device=device) >= physical.reshape(-1)[0]).to(torch.int64)
-            gate, up = forward(resident["w13_weight"], resident["w13_weight_scale"], x, counts).chunk(2, -1)
+            gate, up = _gemm(x, resident["w13_weight"], resident["w13_weight_scale"], counts).chunk(2, -1)
             hidden = torch.nn.functional.silu(gate) * up
-            output = forward(resident["w2_weight"], resident["w2_weight_scale"], hidden, counts)
-        for expert_id in ((0, 1, 0, 1, 5) if substitute else (5, 3, 1, 4, 5)):
+            output = _gemm(hidden, resident["w2_weight"], resident["w2_weight_scale"], counts)
+        for expert_id in (0, 1, 0, 1, 5) if substitute else (5, 3, 1, 4, 5):
             manager.prepare_cache_observation(1, has_prefill=False)
             ids.fill_(5 if substitute else expert_id)
             if substitute:
@@ -212,6 +206,49 @@ def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch, substitut
         assert binding.lrc.layer_step(0) == 5
     finally:
         manager.unsubscribe_graph_streams()
+
+
+@pytest.mark.parametrize("groups", [2, 3])
+@torch.inference_mode()
+def test_eager_split_matches_full_experts(expert_bundle, monkeypatch, groups):
+    binding, full_weights = _setup_binding(expert_bundle, 1)
+    binding.enable_eager_split = True
+    manager, device = binding.manager, binding.device
+    manager.prepare_cache_observation(groups, has_prefill=False)
+    monkeypatch.setattr(manager, "get_comm", lambda *_: None)
+    monkeypatch.setattr(expert_offload_method, "_EXTRA_CTX", SimpleNamespace(moe_comm_method=None, moe_comm_type=None))
+    layer = SimpleNamespace(
+        _expert_offload_binding=binding, moe_config=None, ascend_pertoken_scale=None, ascend_mc2_mask=None
+    )
+    x = torch.randn(groups, HIDDEN_SIZE, generator=torch.Generator().manual_seed(7)).to(device, dtype=torch.bfloat16)
+    weights = torch.ones((groups, 1), device=device, dtype=x.dtype)
+    ids = torch.arange(1, groups + 1, device=device, dtype=torch.int32).view(-1, 1)
+    loaded = []
+    load_resident = binding.load_resident
+
+    def record_loads(slots, loads):
+        loaded.append(loads)
+        load_resident(slots, loads)
+
+    monkeypatch.setattr(binding, "load_resident", record_loads)
+
+    def apply_mxfp(layer, x, topk_weights, topk_ids, **_kwargs):
+        # Each token has one route, in expert order for both the full reference
+        # and the single-slot resident groups.
+        experts = torch.arange(layer.w13_weight.shape[0], device=x.device).unsqueeze(1)
+        counts = (experts >= topk_ids.reshape(1, -1)).sum(dim=1)
+        gate, up = _gemm(x, layer.w13_weight, layer.w13_weight_scale, counts).chunk(2, -1)
+        hidden = torch.nn.functional.silu(gate) * up
+        output = _gemm(hidden, layer.w2_weight, layer.w2_weight_scale, counts)
+        return FusedExpertsResult(routed_out=output * topk_weights)
+
+    method = object.__new__(ExpertOffloadMoEMethod)
+    method.quant_method = SimpleNamespace(apply=apply_mxfp)
+    expected = apply_mxfp(SimpleNamespace(**full_weights), x, weights, ids).routed_out
+    actual = method.apply(layer, x, weights, ids).routed_out
+    assert loaded == [((expert, 0),) for expert in range(1, groups + 1)]
+    assert binding.lrc.layer_step(0) == groups
+    torch.testing.assert_close(actual, expected, rtol=1e-3, atol=1e-3)
 
 
 class _ExpertOffloadAudit(TypedDict):
@@ -408,7 +445,7 @@ def test_checkpoint_prefill_graph_decode_capacity_fallback_and_cleanup(tiny_chec
         worker_extension_cls=f"{__name__}.ExpertOffloadAuditWorker",
         dtype="bfloat16",
         quantization="ascend",
-        async_scheduling=False,
+        async_scheduling=True,
         max_model_len=128,
         max_num_seqs=4,
         max_num_batched_tokens=128,
@@ -418,7 +455,9 @@ def test_checkpoint_prefill_graph_decode_capacity_fallback_and_cleanup(tiny_chec
     )
     llm = LLM(
         **common,
-        additional_config={"expert_offload_config": {"enabled": True, "num_device_experts": 4}},
+        additional_config={
+            "expert_offload_config": {"enabled": True, "num_device_experts": 4, "enable_eager_split": True}
+        },
         compilation_config={"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4]},
     )
     try:
@@ -439,7 +478,8 @@ def test_checkpoint_prefill_graph_decode_capacity_fallback_and_cleanup(tiny_chec
         assert after["replays"] > 0
         assert all(step == 0 for step in before["policy_steps"].values())
         assert len(after["policy_steps"]) == len(before["layer_names"])
-        assert all(step > 0 for step in after["policy_steps"].values())
+        decode_tokens = sum(step["real_tokens"] for step in after["steps"] if not step["prefill"])
+        assert set(after["policy_steps"].values()) == {decode_tokens}
         assert any(step["prefill"] for step in after["steps"])
         assert any(not step["prefill"] and step["mode"] == "FULL" for step in after["steps"])
         assert any(not step["prefill"] and step["mode"] == "NONE" and step["tokens"] > 2 for step in after["steps"])
