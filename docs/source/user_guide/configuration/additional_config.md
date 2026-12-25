@@ -98,16 +98,26 @@ required. Other distributed runtime combinations remain guarded.
 | ---- | ---- | ------- | ----------- |
 | `enabled` | bool | `false` | Enable expert-weight offload. |
 | `num_device_experts` | int or null | `null` | Required when enabled; a positive number of resident slots **per layer per EP worker**. It is never a global capacity. In the runnable single-worker path, `top_k <= num_device_experts < num_experts`. |
-| `host_storage` | object | `{"mode":"local"}` | Typed canonical Host ownership configuration. Unknown nested keys are rejected. |
+| `host_storage` | object | `{"mode":"local","pin_mode":"staging"}` | Typed canonical Host ownership and pinning configuration. Unknown nested keys are rejected. |
 | `host_storage.mode` | `"local"` or `"global_sharded"` | `"local"` | `local` keeps existing single-worker ownership. `global_sharded` defines one fixed canonical owner shard per EP worker, requires enabled offload, explicit EP and uniform linear placement; supports TP>1/DP1 (eager or FULL decode) or TP1/DP>1 (eager) in one container. |
-| `experts_per_bank` | int | `2` | Positive integer. Sets the byte capacity of each of two pinned staging banks per `global_sharded` NPU worker, in units of the largest 64-byte-aligned expert bundle. A value of `1` keeps both banks. Ignored in `local` mode. |
+| `host_storage.pin_mode` | `"staging"` or `"all_pinned"` | `"staging"` | For `global_sharded`, use two pinned transfer banks or pin all shared expert shards for direct H2D. Only `global_sharded` accepts `all_pinned`. Local offload keeps its existing pinned storage. |
+| `experts_per_bank` | int | `2` | Positive integer. Sets the byte capacity of each of two pinned staging banks per `global_sharded` NPU worker, in units of the largest 64-byte-aligned expert bundle. A value of `1` keeps both banks. Ignored with `local` or `all_pinned`. |
 | `balance_transfers` | bool | `false` | Requires `global_sharded`. Place missing experts on ranks with the fewest new copies this layer, breaking ties by route count and rank. Existing hits stay in place. The default prioritizes route count. |
-| `log_h2h_stats` | bool | `false` | Requires `global_sharded`. Log per-bank H2H time and per-thread minor page faults on each NPU rank at INFO level. Independent of `log_transfer_wait`. |
+| `log_h2h_stats` | bool | `false` | Requires `global_sharded` and `staging`. Log per-bank H2H time and per-thread minor page faults on each NPU rank at INFO level. Independent of `log_transfer_wait`. |
 | `log_transfer_wait` | bool | `false` | Requires `global_sharded`. Enable cumulative READY wait statistics and INFO logs on EP rank 0 independently of `balance_transfers`. |
 | `enable_eager_split` | bool | `false` | Split single-worker eager decode into at most four contiguous groups when this saves host-to-device expert copies. Requires `enabled=true` and `host_storage.mode=local`. |
 | `resident_substitution` | bool | `false` | During single-worker decode, allow a similarly scored resident expert to serve a miss. Requires `enabled=true` and `host_storage.mode=local`. The 4% band is fixed. |
 | `protected_positions` | int or null | `null` | Leading protected verification positions, including the anchor. Range: `1` through `num_speculative_tokens + 1`. Set together with `suffix_experts` to enable expert-pool routing. |
 | `suffix_experts` | int or null | `null` | Candidates contributed by each restricted verification row, from `0` through the supported router's TopK. Each row still selects TopK experts from the shared pool. |
+
+With `all_pinned`, each worker registers every local and peer expert mapping
+with CANN. The workers share one physical copy of the prepared expert weights
+and scales. Each worker can copy directly from any shard to its NPU without
+a staging buffer or CPU packing threads. Allow enough pinnable host memory
+for the full expert store, plus temporary loading allocations, runtime buffers
+and any Engram cache. The startup log reports registered bytes per worker.
+Registration failure stops startup. Switch back to `staging` to limit the
+pinned transfer buffers.
 
 With `log_h2h_stats=true`, each `expert_h2h` record describes one staging
 bank fill. `h2h_us` spans the first copy start through the last copy end.
@@ -735,6 +745,33 @@ the checkpoint tables into `<path>/<artifact-version>/table.bin` with a
 with the same checkpoint and directory reuse the completed artifact. Changing
 TP, PCP or cache size does not repack it. Keep the input and generated files
 unchanged during serving.
+
+For two Ascend 950 workers in one container, use MRV2 with
+`--tensor-parallel-size 2 --enable-expert-parallel --enforce-eager` and
+`--engram-config '{"cpu_offload":true}'`. For a 384-expert checkpoint,
+the following `--additional-config` enables direct expert transfers and
+SSD-backed Engram lookups together. Replace the path with a local SSD directory.
+
+```json
+{
+  "expert_offload_config": {
+    "enabled": true,
+    "num_device_experts": 42,
+    "host_storage": {"mode": "global_sharded", "pin_mode": "all_pinned"}
+  },
+  "engram_ssd": {"path": "/local/ssd/engram", "host_memory_bytes": 20000000000},
+  "multistream_overlap_shared_expert": false,
+  "multistream_engram_overlap": false,
+  "enable_fused_mc2": 0
+}
+```
+
+To use staging with the same SSD settings, omit `pin_mode`. For TP=2, 4 or 8,
+keep DP=1 and omit `engram_ssd.layerwise_overlap` and
+`engram_ssd.prefill_lookahead`. Each TP position reads its own hash columns,
+then the ranks gather the results. TP must evenly divide the number of hash
+columns. For DP-only expert offload use TP=1 and eager mode with all workers
+in the same container. Keep PP, PCP and DCP at 1 in both topologies.
 
 For a single Ascend 950 with local expert offload, keep TP, DP, PP and PCP
 at 1 and disable expert parallelism. Start with MRV2 in eager mode, the

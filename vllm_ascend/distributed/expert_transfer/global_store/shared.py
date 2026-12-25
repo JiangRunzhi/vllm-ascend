@@ -37,6 +37,7 @@ class MappedExpertShard:
         self.owner_layout = descriptor.owner_layout
         self.fd = fd
         self.region = region
+        self._pinned_region: torch.Tensor | None = None
         self.prepared = {}
         data = torch.frombuffer(region, dtype=torch.uint8, count=descriptor.nbytes)
         intervals = []
@@ -91,21 +92,31 @@ class MappedExpertShard:
             raise
 
     @classmethod
-    def open(cls, descriptor):
-        fd = os.open(descriptor.path, os.O_RDONLY | os.O_CLOEXEC)
+    def open(cls, descriptor, *, shared_write=False):
+        flags = os.O_RDWR if shared_write else os.O_RDONLY
+        fd = os.open(descriptor.path, flags | os.O_CLOEXEC)
         region = None
         try:
             if os.fstat(fd).st_size != descriptor.nbytes:
                 raise ValueError("shared canonical region length differs from its manifest")
-            # A private writable view avoids read-only tensor warnings. Canonical
-            # bytes are immutable: no page is written or privately copied here.
-            region = mmap.mmap(fd, descriptor.nbytes, access=mmap.ACCESS_COPY)
+            # Pinning may fault pages for write. Use MAP_SHARED in that case
+            # so registration cannot create a private copy of every peer shard.
+            # After publication all workers treat these bytes as immutable.
+            access = mmap.ACCESS_WRITE if shared_write else mmap.ACCESS_COPY
+            region = mmap.mmap(fd, descriptor.nbytes, access=access)
             return cls(descriptor, fd, region)
         except BaseException:
             if region is not None:
                 region.close()
             os.close(fd)
             raise
+
+    def pin(self) -> None:
+        """Register the complete mapping once in this worker's NPU context."""
+        if self._pinned_region is None:
+            data = torch.frombuffer(self.region, dtype=torch.uint8, count=self.descriptor.nbytes)
+            torch.ops._C_ascend.register_pinned_host_mmap(data)
+            self._pinned_region = data
 
     def prefault_read(self) -> bool:
         """Populate this process's peer PTEs without writing the private mapping."""
@@ -124,6 +135,9 @@ class MappedExpertShard:
         return self.prepared[name].source_span(self.owner_layout.local_row(expert_id))
 
     def close(self):
+        if self._pinned_region is not None:
+            torch.ops._C_ascend.unregister_pinned_host_mmap(self._pinned_region)
+            self._pinned_region = None
         self.prepared.clear()
         if self.region is not None:
             self.region.close()

@@ -270,6 +270,7 @@ class LayerOffloadBinding:
         self.log_transfer_wait = expert_offload_config.log_transfer_wait
         self.log_h2h_stats = expert_offload_config.log_h2h_stats
         self.experts_per_bank = expert_offload_config.experts_per_bank
+        self.pin_mode = expert_offload_config.host_storage.pin_mode
         self.top_k = layer.top_k
         # The config says only whether substitution runs; None is what keeps offload exact.
         self.substitution_threshold = substitution_band if expert_offload_config.resident_substitution else None

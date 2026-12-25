@@ -645,14 +645,10 @@ def normalize_engram_config(vllm_config: VllmConfig) -> None:
 
 @config(config=ConfigDict(frozen=True))
 class ExpertOffloadHostStorageConfig:
-    """Canonical Host ownership, independent of device cache placement.
-
-    global_sharded defines the configuration contract for static EP.
-    Its runtime remains unavailable until distributed transfer and dispatch
-    are implemented.
-    """
+    """Canonical Host ownership and DMA policy for shared expert shards."""
 
     mode: Literal["local", "global_sharded"] = "local"
+    pin_mode: Literal["staging", "all_pinned"] = "staging"
 
 
 @config(config=ConfigDict(frozen=True))
@@ -686,6 +682,11 @@ class ExpertOffloadConfig:
             raise ValueError("expert_offload_config.resident_substitution requires expert_offload_config.enabled")
         if self.resident_substitution and self.host_storage.mode != "local":
             raise ValueError("expert_offload_config.resident_substitution requires single-worker local Host storage")
+        if self.host_storage.pin_mode == "all_pinned":
+            if self.host_storage.mode != "global_sharded":
+                raise ValueError("host_storage.pin_mode=all_pinned requires global_sharded Host storage")
+            if self.log_h2h_stats:
+                raise ValueError("expert_offload_config.log_h2h_stats requires host_storage.pin_mode=staging")
         if self.log_h2h_stats and self.host_storage.mode != "global_sharded":
             raise ValueError("expert_offload_config.log_h2h_stats requires global_sharded Host storage")
         if self.log_transfer_wait and self.host_storage.mode != "global_sharded":

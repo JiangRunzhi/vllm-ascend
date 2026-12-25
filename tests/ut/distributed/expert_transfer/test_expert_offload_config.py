@@ -40,6 +40,18 @@ def test_h2h_stats_requires_global_sharded_and_explicit_boolean():
             ExpertOffloadConfig(**options, log_h2h_stats=invalid)
 
 
+def test_host_pin_mode_validation():
+    options = dict(enabled=True, num_device_experts=2)
+    storage = {"mode": "global_sharded"}
+    assert ExpertOffloadConfig(**options, host_storage=storage).host_storage.pin_mode == "staging"
+    with pytest.raises(ValueError, match="pin_mode"):
+        ExpertOffloadConfig(**options, host_storage=dict(storage, pin_mode="unknown"))
+    with pytest.raises(ValueError, match="global_sharded"):
+        ExpertOffloadConfig(**options, host_storage={"pin_mode": "all_pinned"})
+    with pytest.raises(ValueError, match="log_h2h_stats"):
+        ExpertOffloadConfig(**options, host_storage=dict(storage, pin_mode="all_pinned"), log_h2h_stats=True)
+
+
 def test_experts_per_bank_config():
     assert ExpertOffloadConfig().experts_per_bank == 2
     for count in (1, 4):
@@ -175,8 +187,19 @@ def test_single_worker_ssd_loader_keeps_expert_offload_guards():
         validate_expert_offload_config(config, vc, ac)
 
 
-@pytest.mark.parametrize("graph", [False, True])
-def test_single_worker_ssd_and_experts_from_mixed_checkpoint(tmp_path, graph):
+@pytest.mark.parametrize(
+    "tp,dp,graph,pin_mode",
+    [
+        (1, 1, False, "staging"),
+        (1, 1, True, "staging"),
+        (2, 1, False, "staging"),
+        (2, 1, True, "all_pinned"),
+        (4, 1, False, "all_pinned"),
+        (8, 1, False, "all_pinned"),
+        (1, 2, False, "all_pinned"),
+    ],
+)
+def test_ssd_and_experts_from_mixed_checkpoint(tmp_path, tp, dp, graph, pin_mode):
     from vllm.config.compilation import CompilationMode, CUDAGraphMode
 
     vc, _ = make_configs()
@@ -204,6 +227,10 @@ def test_single_worker_ssd_and_experts_from_mixed_checkpoint(tmp_path, graph):
     vc.model_config.model = str(checkpoint)
     vc.model_config.architecture = "DeepseekV41ForCausalLM"
     vc.parallel_config.use_ubatching = False
+    vc.parallel_config.tensor_parallel_size = tp
+    vc.parallel_config.data_parallel_size = dp
+    vc.parallel_config.enable_expert_parallel = tp * dp > 1
+    storage = {"mode": "global_sharded" if tp * dp > 1 else "local", "pin_mode": pin_mode}
     vc.scheduler_config.max_num_batched_tokens = 2048
     vc.model_config.enforce_eager = not graph
     vc.compilation_config = SimpleNamespace(
@@ -214,14 +241,14 @@ def test_single_worker_ssd_and_experts_from_mixed_checkpoint(tmp_path, graph):
     vc.engram_config = EngramConfig(cpu_offload=True, dp_shared_memory=False)
     vc.load_config = LoadConfig(load_format="auto", use_tqdm_on_load=False)
     vc.additional_config = {
-        "expert_offload_config": {"enabled": True, "num_device_experts": 32, "host_storage": {"mode": "local"}},
+        "expert_offload_config": {"enabled": True, "num_device_experts": 32, "host_storage": storage},
         "engram_ssd": {
             "path": str(tmp_path / "ssd"),
             "host_memory_bytes": 512 * 1024**2,
             "threads_per_disk": 1,
             "queue_depth": 4,
             "io_cpu_list": [],
-            "layerwise_overlap": True,
+            **({"layerwise_overlap": True} if tp == 1 else {}),
             "prefill_lookahead": False,
         },
         "multistream_engram_overlap": False,
@@ -233,7 +260,9 @@ def test_single_worker_ssd_and_experts_from_mixed_checkpoint(tmp_path, graph):
     assert ac.engram_ssd.enabled and ac.expert_offload_config.enabled
     assert ac._validate_engram_ssd_cross_config(vc, vc.engram_config) == []
     validate_expert_offload_config(ac.expert_offload_config, vc, ac)
-    validate_expert_offload_layer(ac.expert_offload_config, 384, 6)
+    assert ac.expert_offload_config.host_storage.pin_mode == pin_mode
+    topology = resolve_expert_offload_topology(ac.expert_offload_config, vc.parallel_config)
+    validate_expert_offload_layer(ac.expert_offload_config, 384, 6, topology=topology)
     loader = get_model_loader(vc.load_config)
     weights = dict(loader._get_weights_iterator(loader.Source(str(checkpoint), None)))
     assert weights.keys() == expected.keys()

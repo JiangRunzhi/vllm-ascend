@@ -228,6 +228,48 @@ def _verify_tp2_staging(expert_factory, kind, rank):
             runtime.close()
 
 
+def _verify_tp2_all_pinned(expert_factory, kind, rank, *, fail=False):
+    layer, _ = expert_factory(kind, experts=12, ep_size=2, ep_rank=rank, pin_mode="all_pinned")
+    binding = layer._expert_offload_binding
+    binding.initialize_storage(layer)
+    binding.host_store.convert_to_native_layout(binding.adapter, "cpu")
+    binding.device = SimpleNamespace(type="npu")
+    registered, released = [], []
+
+    def register(data):
+        if fail and rank == 1 and registered:
+            raise RuntimeError("injected pin failure")
+        registered.append((data.data_ptr(), data.numel()))
+
+    def unregister(data):
+        released.append((data.data_ptr(), data.numel()))
+
+    control = ExpertOffloadControl(dist.group.WORLD)
+    with (
+        patch.object(torch.ops._C_ascend, "register_pinned_host_mmap", register, create=True),
+        patch.object(torch.ops._C_ascend, "unregister_pinned_host_mmap", unregister, create=True),
+    ):
+        if fail:
+            with pytest.raises(RuntimeError, match="injected pin failure"):
+                EagerExpertCoordinator.bootstrap([binding], control)
+        else:
+            runtime = EagerExpertCoordinator.bootstrap([binding], control)
+            try:
+                assert runtime.batch_transfer is None
+                assert not hasattr(binding.source_provider, "batch_transfer")
+                assert len(registered) == 2
+                for expert_id in (0, 11):
+                    for name in binding.adapter.output_names:
+                        span = binding.source_provider.source(expert_id, name)
+                        ptr, size = registered[binding.owner_layout.owner_of(expert_id)]
+                        assert ptr <= span.data_ptr and span.data_ptr + span.nbytes <= ptr + size
+                binding.materialize_resident((0, 11), ((0, 0), (11, 1)))
+                _verify_native_rows(binding, SimpleNamespace(**binding.resident), (0, 11))
+            finally:
+                runtime.close()
+        assert registered and sorted(released) == sorted(registered)
+
+
 def _verify_tp2_dspark(expert_factory, manager_factory, kind, rank, *, log_wait):
     # K=5 plus the anchor. One request can replay the two-request graph,
     # leaving rank 1 entirely padded while both ranks still load experts.
@@ -341,6 +383,8 @@ def test_eager_ep_real_processes(expert_factory, manager_factory, native_runtime
             assert all(shard.fd is None and shard.region is None for shard in shards)
             if size == 2 and not use_dp:
                 _verify_tp2_staging(expert_factory, kind, rank)
+                _verify_tp2_all_pinned(expert_factory, kind, rank)
+                _verify_tp2_all_pinned(expert_factory, kind, rank, fail=True)
                 _verify_tp2_dspark(expert_factory, manager_factory, kind, rank, log_wait=True)
                 module = "vllm_ascend.distributed.expert_transfer.eager_coordinator"
                 with patch(f"{module}.monotonic_ns") as clock, patch(f"{module}.logger.info") as log:

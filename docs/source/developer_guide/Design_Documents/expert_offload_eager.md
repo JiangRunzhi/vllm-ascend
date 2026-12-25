@@ -64,13 +64,22 @@ offload configuration conflicts remain unsupported.
    dummy workload distributed and clamps invalid padding IDs. Finalize removes
    TP padding.
 
-Source mappings are not pinned tensors. On NPU, each worker owns two pinned
+The workers agree on `expert_offload_config.host_storage.pin_mode` at
+bootstrap. In `all_pinned` mode each worker registers its own and all peer
+mappings with `aclrtHostRegisterV2(ACL_HOST_REG_PINNED)`. Peers use writable
+shared mappings to avoid copy-on-write during registration. All published
+bytes remain immutable. The direct transfer path validates pinned sources and
+uses their native byte offsets for both resident misses and complete owner
+loads. A registration error fails the mapping round on all ranks. Rollback
+and shutdown unregister mappings before unmapping them.
+
+In the default `staging` mode, each NPU worker owns two pinned
 staging banks, independent of TP size. Let `B` be the largest sum of physical
 field sizes for one expert across layers, rounded up to a multiple of 64 bytes.
 Each worker reserves `2 * experts_per_bank * B` bytes. The positive integer
 `expert_offload_config.experts_per_bank` defaults to `2` and must match across
 ranks. It controls byte capacity, so a batch can span fields and expert IDs.
-Setting it to `1` still uses both banks. Local copies bypass staging.
+Setting it to `1` still uses both banks. Single-worker offload bypasses staging.
 One persistent packing thread and three native helpers split each bank along
 64-byte cache lines. All four finish before H2D submission. While that bank
 transfers, the same threads pack the next bank. An event protects each bank

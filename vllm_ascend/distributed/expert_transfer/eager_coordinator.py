@@ -219,6 +219,7 @@ class EagerExpertCoordinator:
                     binding.log_transfer_wait,
                     binding.log_h2h_stats,
                     binding.experts_per_bank,
+                    binding.pin_mode,
                     binding.num_experts,
                     binding.num_slots,
                     binding.top_k,
@@ -232,8 +233,11 @@ class EagerExpertCoordinator:
         if any(item != (identity, specs) for item in self.control.gather("bootstrap", (identity, specs))):
             raise ValueError("eager offload requires identical configuration and one container/PID namespace")
         first = self.bindings[0]
+        if any(binding.pin_mode != first.pin_mode for binding in self.bindings):
+            raise ValueError("layers sharing expert storage must use the same pin_mode")
+        all_pinned = first.device.type == "npu" and first.pin_mode == "all_pinned"
         cpus = set()
-        if first.device.type == "npu":
+        if first.device.type == "npu" and not all_pinned:
             if any(binding.experts_per_bank != first.experts_per_bank for binding in self.bindings):
                 raise ValueError("layers sharing staging banks must use the same experts_per_bank")
             expert_bytes = max(
@@ -276,8 +280,9 @@ class EagerExpertCoordinator:
                 for rank, (_, descriptor) in enumerate(publications):
                     if descriptor.owner_layout.ep_rank != rank or descriptor.layer_key != binding.layer_key:
                         raise ValueError("canonical manifest has a different layer or EP owner")
-                    shard = local if rank == self.control.rank else MappedExpertShard.open(descriptor)
-                    if shard is not local:
+                    shard = local
+                    if rank != self.control.rank:
+                        shard = MappedExpertShard.open(descriptor, shared_write=all_pinned)
                         self.shards.append(shard)
                         if self.batch_transfer is not None:
                             start = monotonic_ns()
@@ -286,6 +291,8 @@ class EagerExpertCoordinator:
                                     fallback_shards += 1
                             prefault_ns += monotonic_ns() - start
                             prefault_bytes += descriptor.nbytes
+                    if all_pinned:
+                        shard.pin()
                     directory.publish(binding.layer_key, shard)
                 directory.seal()
                 provider = (
@@ -304,6 +311,13 @@ class EagerExpertCoordinator:
                 binding.layer_key, binding.num_experts, self.control.size, binding.num_slots
             )
 
+        if all_pinned:
+            logger.info(
+                "Expert all_pinned rank=%d registered_bytes=%d shards=%d",
+                self.control.rank,
+                sum(shard.descriptor.nbytes for shard in self.shards),
+                len(self.shards),
+            )
         if prefault_bytes:
             logger.info(
                 "Expert H2H rank=%d peer_prefault_bytes=%d prefault_ms=%.2f fallback_shards=%d",
@@ -366,7 +380,7 @@ class EagerExpertCoordinator:
         tokens = int(binding.observation_tokens_cpu[0])
         try:
             # Independent load stream: never wait for the stream blocked on
-            # this callback. TorchExpertTransfer fences staged DMA before READY.
+            # this callback. TorchExpertTransfer fences DMA before READY.
             torch.npu.set_device(binding.device)
             with torch.npu.stream(binding.manager.graph_load_stream):
                 self._coordinate(binding, ids, scores, tokens, False, resident_only=True, captured=True)

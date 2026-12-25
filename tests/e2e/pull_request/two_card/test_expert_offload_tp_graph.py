@@ -15,7 +15,8 @@ from vllm_ascend.utils import is_950
 
 
 @pytest.mark.skipif(not is_950(), reason="MXFP4 expert offload requires Ascend 950")
-def test_tp_full_decode_and_automatic_fallback(tmp_path_factory, monkeypatch, tmp_path):
+@pytest.mark.parametrize("pin_mode", ["staging", "all_pinned"])
+def test_tp_full_decode_and_automatic_fallback(tmp_path_factory, monkeypatch, tmp_path, pin_mode):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     # G=2 covers both B=1 (second TP rank idle) and B=2 (exact capacity).
@@ -42,7 +43,7 @@ def test_tp_full_decode_and_automatic_fallback(tmp_path_factory, monkeypatch, tm
             "expert_offload_config": {
                 "enabled": True,
                 "num_device_experts": 2,
-                "host_storage": {"mode": "global_sharded"},
+                "host_storage": {"mode": "global_sharded", "pin_mode": pin_mode},
             },
         },
     )
