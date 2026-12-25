@@ -548,8 +548,6 @@ def select_moe_comm_method(
                 moe_comm_type.name,
                 _reason,
             )
-        # MC2 and FusedMC2 lack the routed expert LoRA hooks.
-        moe_comm_type = MoECommType.ALLGATHER if full_graph else MoECommType.ALLTOALL
     elif not is_draft_model and (allowed := get_allowed_moe_comm_types(vllm_config)) is not None:
         moe_comm_type = MoECommType.ALLGATHER
         if (

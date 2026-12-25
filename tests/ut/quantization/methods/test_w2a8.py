@@ -17,7 +17,6 @@ from vllm_ascend import ascend_forward_context as context
 from vllm_ascend.ascend_forward_context import MoECommType as Comm
 from vllm_ascend.device.hardware import AscendDeviceType as Device
 from vllm_ascend.device.hardware_profile import get_hardware_profile
-from vllm_ascend.ops.fused_moe import moe_comm_method as comm
 from vllm_ascend.ops.fused_moe import moe_mlp
 from vllm_ascend.ops.fused_moe import token_dispatcher as dispatch
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
@@ -26,7 +25,7 @@ from vllm_ascend.ops.fused_moe.dataclass.router_input import MoeRouterInput as R
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import MoETokenDispatchInput as DispatchInput
 from vllm_ascend.quantization.configs import modelslim_config as slim
 from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod as Adapter
-from vllm_ascend.quantization.methods import base, registry
+from vllm_ascend.quantization.methods import registry
 from vllm_ascend.quantization.methods.w2a8.w2a8 import AscendW2A8FusedMoEMethod as Method
 from vllm_ascend.quantization.quant_type import QuantType as Quant
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg as ScaleAlg
@@ -151,9 +150,8 @@ class TestW2A8ModelSlim(unittest.TestCase):
     def test_hardware_and_mc2(self):
         ascend = NS(mc2_comm_alg=None, combine_quant_mode=0, enable_fused_mc2=False)
         _stub(self, w2a8, get_ascend_config=ascend)
-        for device in (Device.A3, Device.A6, Device.A5):
-            for module in (base, w2a8):
-                _stub(self, module, get_current_hardware_profile=get_hardware_profile(device))
+        for device in (Device.A3, Device.A5):
+            _stub(self, w2a8, get_current_hardware_profile=get_hardware_profile(device))
             if device == Device.A5:
                 w2a8._require_w2a8_hardware()
             else:
@@ -278,11 +276,15 @@ class TestW2A8Runtime(unittest.TestCase):
 class TestW2A8MoEIntegration(unittest.TestCase):
     def setUp(self):
         self.cfg = _config(hidden=4096)
-        ascend = NS(mc2_comm_alg=None, combine_quant_mode=0, enable_fused_mc2=False)
+        ascend = NS(
+            mc2_comm_alg=None,
+            combine_quant_mode=0,
+            enable_fused_mc2=False,
+            expert_offload_config=NS(expert_offload=False, enable_multi_card=False),
+        )
         for module in (context, w2a8, dispatch):
             _stub(self, module, get_current_hardware_profile=get_hardware_profile(Device.A5), get_ascend_config=ascend)
         _stub(self, context, is_moe_model=True, get_mc2_tokens_capacity=512, get_ep_group=NS(world_size=2))
-        _stub(self, context, is_drafter_moe_model=True, is_deepgemm_mega_moe_requested=False)
 
     def _inputs(self, kind, n, hidden=4096, mapping=None):
         r = Router(expert_map=mapping, global_redundant_expert_num=0, mc2_mask=None, apply_router_weight_on_input=False)
@@ -295,7 +297,7 @@ class TestW2A8MoEIntegration(unittest.TestCase):
     def test_mc2_dispatch_and_combine(self, send, combine):
         group = NS(device_group=Mock(), rank_in_group=0, world_size=2)
         _stub(self, torch.distributed, get_rank=0)
-        _stub(self, dispatch, get_mc2_group=group, get_current_vllm_config=self.cfg, get_standard_mc2_capacity=128)
+        _stub(self, dispatch, get_mc2_group=group, get_current_vllm_config=self.cfg, get_mc2_tokens_capacity=128)
         _stub(self, dispatch, get_ascend_config=NS(get_mc2_comm_alg=lambda: "", combine_quant_mode=4))
         _stub(self, dispatch, should_skip_allreduce_across_dp_group=False, get_dynamic_mx_quant_scale_alg=ScaleAlg.CEIL)
         inputs = self._inputs(Quant.W2A8, 3, 1024, torch.tensor([0, 1, -1, -1]))
@@ -311,7 +313,7 @@ class TestW2A8MoEIntegration(unittest.TestCase):
     def test_quant_params_and_allgather_threshold(self, route):
         _stub(self, dispatch, get_dynamic_mx_quant_scale_alg=ScaleAlg.MAX_EXPONENT)
         gather = dispatch.TokenDispatcherWithAllGather(top_k=1, num_local_experts=2)
-        for kind, modes in ((Quant.W2A8, (3, 3)), (Quant.W4A4MXFP, (-1, 9)), (Quant.W8A8MXFP, ()), (Quant.NONE, ())):
+        for kind, modes in ((Quant.W2A8, (3, 3)), (Quant.W8A8MXFP, ()), (Quant.NONE, ())):
             q = MoEQuantParams(quant_type=kind)
             self.assertEqual(q.uses_mxfp_act_dispatch, kind != Quant.NONE)
             self.assertEqual(q.mc2_uses_token_counts, kind == Quant.W2A8)
@@ -341,25 +343,6 @@ class TestW2A8MoEIntegration(unittest.TestCase):
             out, event = moe_mlp.apply_moe_mlp(x, method)
             self.assertIs(out, x.layer.w2a8_weights.apply.return_value[0])
             self.assertIs(event, stream.return_value.record_event.return_value if overlap else None)
-
-    def test_setup_and_independent_draft_lora_routes(self):
-        cfg, moe = self.cfg, NS(ep_size=2, num_experts=8, num_local_experts=4)
-        _stub(self, comm, AllGatherCommImpl="ag", AlltoAllCommImpl="all", FusedMC2CommImpl="fm", MC2CommImpl="mc2")
-        with patch.object(comm, "_MoECommMethods", {}), patch.object(comm, "get_current_vllm_config_or_none") as active:
-            for case in ("initial", "target", "draft", "lora"):
-                draft = case == "draft"
-                cfg.speculative_config = NS(draft_model_config=cfg.model_config) if draft else None
-                cfg.lora_config = object() if case == "lora" else None
-                active.return_value = None if case == "initial" else cfg
-                comm.setup_moe_comm_method(moe, Quant.W8A8)
-                for key in (moe, None):
-                    self.assertEqual(comm.get_moe_comm_method(Comm.ALLTOALL, key), None if case == "target" else "all")
-                    if case == "target":
-                        self.assertIsNone(comm.get_moe_comm_method(Comm.FUSED_MC2, key))
-                if draft or cfg.lora_config:
-                    for n, expected in ((1, "mc2" if draft else "all"), (513, "all")):
-                        route = context.select_moe_comm_method(n, cfg, is_draft_model=draft)
-                        self.assertEqual(comm.get_moe_comm_method(route, moe), expected)
 
     def test_mc2_selection_and_mask(self):
         cfg = self.cfg

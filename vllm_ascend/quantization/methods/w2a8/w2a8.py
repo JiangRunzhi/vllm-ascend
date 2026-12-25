@@ -15,10 +15,10 @@ import torch
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
-from vllm_ascend.device.hardware_profile import HardwareCapability, WeightFormat, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import build_fused_experts_input
 
-from ..base import AscendMoEScheme, QuantType, require_mx_weight_format
+from ..base import AscendMoEScheme, QuantType
 from ..registry import register_scheme
 
 if TYPE_CHECKING:
@@ -33,7 +33,6 @@ K_TILE = 16
 
 
 def _require_w2a8_hardware() -> None:
-    require_mx_weight_format(WeightFormat.MXFP4)
     if not get_current_hardware_profile().supports(HardwareCapability.MOE_DISPATCH_SHARED_EXPERT_ARGS):
         raise NotImplementedError("W2A8 mixed-precision MoE requires Ascend 950 (A5) hardware support.")
 

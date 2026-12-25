@@ -16,6 +16,7 @@
 #
 
 import json
+from enum import IntEnum
 from pathlib import Path
 
 import torch
@@ -35,6 +36,12 @@ from vllm_ascend.utils import (
 # filterations when operators allow to pass data with these three dtypes directly.
 QUANT_DTYPES = (torch_npu.float4_e2m1fn_x2, torch_npu.hifloat8)
 SCALE_DTYPES = (torch_npu.float8_e8m0fnu,)
+
+
+class DynamicMXQuantScaleAlg(IntEnum):
+    MAX_EXPONENT = 0
+    CEIL = 1
+    FP4_CEIL = 2
 
 
 def is_fused_moe_layer(layer: torch.nn.Module) -> bool:
