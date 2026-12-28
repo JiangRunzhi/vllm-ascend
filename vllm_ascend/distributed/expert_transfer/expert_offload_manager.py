@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import ctypes
 import math
 import os
 from collections.abc import Sequence
@@ -18,11 +19,18 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
 from .decode_groups import plan_eager_split
 from .expert_offload_config import ExpertOffloadTopology, validate_expert_offload_layer
-from .expert_offload_utils import ExpertMapBuffer, ExpertWeightView, PreparedExpertTensor, forward_scope
+from .expert_offload_utils import (
+    ExpertMapBuffer,
+    ExpertWeightView,
+    PreparedExpertTensor,
+    forward_scope,
+    get_shared_preparation,
+)
 from .expert_weight_transfer import PinnedExpertAddresses, TorchExpertTransfer
 from .global_routing import RankRoutingSnapshot, merge_rank_routes
 from .global_store.owner import ExpertOwnerLayout
 from .global_store.provider import ExpertSourceProvider, LocalExpertSourceProvider
+from .global_store.shared import MappedExpertShard
 from .global_store.types import ExpertByteSpan, ExpertLayerKey, NativeExpertLayout
 from .lrc_policy import LRCExpertCachePolicy
 from .multi_card_planner import ExpertResidency, Placement, plan_placement
@@ -35,6 +43,7 @@ if TYPE_CHECKING:
 
 ACL_MEMCPY_DEVICE_TO_HOST = 2
 EXPERTS_PER_HOST_CHUNK = 32
+SHARED_PREPARE_BUFFER_BYTES = 16 * 1024 * 1024
 
 
 class MXFPExpertAdapter:
@@ -102,7 +111,7 @@ class HostExpertStore:
         """Resolve a global logical expert to an exact owner-local native span."""
         return self.prepared[name].source_span(self.owner_layout.local_row(expert_id))
 
-    def convert_to_native_layout(self, adapter, device) -> None:
+    def convert_to_native_layout(self, adapter, device, *, shared_layer_key: ExpertLayerKey | None = None) -> None:
         """Convert each expert once, retaining its complete physical storage on CPU.
 
         Only one conversion bundle is live on the NPU. Physical copies bypass
@@ -114,11 +123,15 @@ class HostExpertStore:
         import acl  # type: ignore[import-not-found]
         import torch_npu
 
+        shared = get_shared_preparation() if shared_layer_key is not None else None
+        if shared is not None and self in shared.pending:
+            raise RuntimeError("expert owner shard already prepared during this model load")
         prepared: dict[str, PreparedExpertTensor] = {}
         for local_row, expert_id in enumerate(self.owner_layout.expert_ids):
             expert_weights = adapter.load_experts(self, (expert_id,), device)
             # Loading only: complete format conversion before reading its storage.
             torch.npu.current_stream(device).synchronize()
+            layouts = {}
             for name, tensor in expert_weights.items():
                 # Include native padding in weights and packed scale storage.
                 # A shifted pointer cannot copy the complete physical allocation.
@@ -141,7 +154,20 @@ class HostExpertStore:
                 )
                 if local_row > 0 and layout != prepared[name].layout:
                     raise ValueError(f"inconsistent native expert layout for {name} of expert {expert_id}")
-                if local_row == 0:
+                layouts[name] = layout
+            if shared is not None and local_row == 0:
+                if shared.scratch is None:
+                    shared.scratch = torch.empty(
+                        SHARED_PREPARE_BUFFER_BYTES, dtype=torch.uint8, device="cpu", pin_memory=True
+                    )
+                shard = MappedExpertShard.allocate(shared_layer_key, self.owner_layout, layouts)
+                shared.pending[self] = shard
+                prepared = shard.prepared
+
+            for name, tensor in expert_weights.items():
+                layout = layouts[name]
+                expert_bytes = layout.expert_bytes
+                if local_row == 0 and shared is None:
                     # The host allocator rounds large pinned allocations up to a
                     # power of two. Splitting 288 experts into 32-expert chunks
                     # avoids reserving space for 512 experts in every GLM layer.
@@ -162,6 +188,21 @@ class HostExpertStore:
                     )
                 # ACL reads the storage as bytes, never interpreting NZ as ND.
                 chunk, row = prepared[name].source_chunk(local_row)
+                if shared is not None:
+                    # Synchronous D2H lets every layer reuse one buffer. First-touch
+                    # the final mapping on the owner thread, including NZ padding.
+                    scratch = shared.scratch
+                    assert scratch is not None
+                    target = chunk[row].data_ptr()
+                    for offset in range(0, expert_bytes, scratch.numel()):
+                        size = min(scratch.numel(), expert_bytes - offset)
+                        error = acl.rt.memcpy(
+                            scratch.data_ptr(), size, tensor.data_ptr() + offset, size, ACL_MEMCPY_DEVICE_TO_HOST
+                        )
+                        if error:
+                            raise RuntimeError(f"expert preparation device-to-host copy failed: ACL error {error}")
+                        ctypes.memmove(target + offset, scratch.data_ptr(), size)
+                    continue
                 error = acl.rt.memcpy(
                     chunk[row].data_ptr(),
                     expert_bytes,
@@ -277,6 +318,12 @@ class LayerOffloadBinding:
         # The config says only whether substitution runs; None is what keeps offload exact.
         self.substitution_threshold = substitution_band if expert_offload_config.resident_substitution else None
         self.device = torch.device(layer.moe_config.device)
+        self.direct_shared_prepare = (
+            global_mode
+            and self.owner_layout.ep_size > 1
+            and self.device.type == "npu"
+            and expert_offload_config.host_storage.direct_shared_prepare
+        )
         self.adapter = MXFPExpertAdapter(layer, quant_scheme)
         self.host_store = HostExpertStore(layer, self.adapter.tensor_names, owner_layout=self.owner_layout)
         self.source_provider: ExpertSourceProvider = LocalExpertSourceProvider(self.host_store, self.layer_key)
@@ -344,13 +391,23 @@ class LayerOffloadBinding:
         return self.resident_substitution.staged_roles(rows) == RESTRICTED
 
     def initialize_storage(self, layer) -> None:
-        self.host_store.copy_from_layer(layer, pin_memory=self.device.type == "npu")
+        self.host_store.copy_from_layer(layer, pin_memory=self.device.type == "npu" and not self.direct_shared_prepare)
         initial_experts = tuple(self.owner_layout.expert_ids[: self.num_slots])
         self.pinned_addresses = None
         self.resident = self.adapter.load_experts(self.host_store, initial_experts, self.device)
         if self.device.type == "npu":
             torch.npu.current_stream(self.device).synchronize()
-            self.host_store.convert_to_native_layout(self.adapter, self.device)
+            if self.direct_shared_prepare:
+                from .eager_coordinator import _resolve_staging_cpus, _staging_affinity
+
+                shared = get_shared_preparation()
+                if shared.staging_cpus is None:
+                    shared.staging_cpus = _resolve_staging_cpus(self.device) if self.pin_mode == "staging" else set()
+                    logger.info("Expert direct_shared_prepare enabled, pin_mode=%s", self.pin_mode)
+                with _staging_affinity(shared.staging_cpus):
+                    self.host_store.convert_to_native_layout(self.adapter, self.device, shared_layer_key=self.layer_key)
+            else:
+                self.host_store.convert_to_native_layout(self.adapter, self.device)
         self.mapping = ExpertMapBuffer(self.num_experts, self.device)
         # A TP shard may contain a final padding row even when G*K fits
         # globally. Reserve a whole local row, including all K route entries.

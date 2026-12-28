@@ -18,7 +18,7 @@ from vllm.platforms import current_platform
 
 from vllm_ascend.cpu_binding import DeviceInfo
 
-from .expert_offload_utils import ExpertWeightView
+from .expert_offload_utils import ExpertWeightView, get_shared_preparation
 from .global_routing import RankRoutingSnapshot
 from .global_store.directory import CanonicalExpertDirectory
 from .global_store.provider import GlobalExpertSourceProvider, LocalExpertSourceProvider
@@ -279,6 +279,7 @@ class EagerExpertCoordinator:
                     binding.log_h2h_stats,
                     binding.experts_per_bank,
                     binding.pin_mode,
+                    binding.direct_shared_prepare,
                     binding.num_experts,
                     binding.num_slots,
                     binding.top_k,
@@ -305,7 +306,10 @@ class EagerExpertCoordinator:
             size = staging_bytes(expert_bytes, first.experts_per_bank)
             if any(binding.log_h2h_stats != first.log_h2h_stats for binding in self.bindings):
                 raise ValueError("layers sharing staging banks must use the same log_h2h_stats")
-            cpus = _resolve_staging_cpus(first.device)
+            if first.direct_shared_prepare:
+                cpus = get_shared_preparation().staging_cpus or set()
+            else:
+                cpus = _resolve_staging_cpus(first.device)
             with _staging_affinity(cpus):
                 if first.log_h2h_stats and cpus:
                     logger.info("Expert H2H rank=%d allowed_cpus=%s", self.control.rank, sorted(cpus))
@@ -318,8 +322,11 @@ class EagerExpertCoordinator:
             local = None
             failure = None
             try:
-                with _staging_affinity(cpus):
-                    local = MappedExpertShard.publish(binding.layer_key, binding.host_store, local_touch=bool(cpus))
+                if binding.direct_shared_prepare:
+                    local = get_shared_preparation().pending.pop(binding.host_store)
+                else:
+                    with _staging_affinity(cpus):
+                        local = MappedExpertShard.publish(binding.layer_key, binding.host_store, local_touch=bool(cpus))
                 self.shards.append(local)
             except Exception as exc:
                 failure = self._failure(exc)

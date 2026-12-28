@@ -73,6 +73,7 @@ def expert_factory(load_hook_class, monkeypatch):
         log_h2h_stats=False,
         experts_per_bank=2,
         pin_mode="staging",
+        direct_shared_prepare=False,
         model_id="test-model",
         layer_name="model.layers.0.mlp.experts",
         router=None,
@@ -144,7 +145,11 @@ def expert_factory(load_hook_class, monkeypatch):
                 log_transfer_wait=log_transfer_wait,
                 log_h2h_stats=log_h2h_stats,
                 experts_per_bank=experts_per_bank,
-                host_storage={"mode": "global_sharded" if ep_size > 1 else "local", "pin_mode": pin_mode},
+                host_storage={
+                    "mode": "global_sharded" if ep_size > 1 else "local",
+                    "pin_mode": pin_mode,
+                    "direct_shared_prepare": direct_shared_prepare,
+                },
             ),
             topology=(
                 ExpertOffloadTopology(1, ep_size) if use_dp else ExpertOffloadTopology(ep_size, 1)

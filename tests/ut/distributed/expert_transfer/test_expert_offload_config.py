@@ -52,6 +52,16 @@ def test_host_pin_mode_validation():
         ExpertOffloadConfig(**options, host_storage=dict(storage, pin_mode="all_pinned"), log_h2h_stats=True)
 
 
+def test_direct_shared_prepare_is_opt_in_and_global_only():
+    options = dict(enabled=True, num_device_experts=2)
+    assert not ExpertOffloadConfig(**options).host_storage.direct_shared_prepare
+    with pytest.raises(ValueError, match="global_sharded"):
+        ExpertOffloadConfig(**options, host_storage={"direct_shared_prepare": True})
+    for invalid in ("true", 1, None):
+        with pytest.raises(ValueError, match="direct_shared_prepare"):
+            ExpertOffloadConfig(**options, host_storage={"mode": "global_sharded", "direct_shared_prepare": invalid})
+
+
 def test_experts_per_bank_config():
     assert ExpertOffloadConfig().experts_per_bank == 2
     for count in (1, 4):

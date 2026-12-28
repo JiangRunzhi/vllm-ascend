@@ -18,7 +18,8 @@ from vllm_ascend.distributed.expert_transfer.eager_coordinator import (
     ExpertOffloadControl,
     TransferWaitStats,
 )
-from vllm_ascend.distributed.expert_transfer.expert_offload_utils import requires_dp_sync
+from vllm_ascend.distributed.expert_transfer.expert_offload_utils import requires_dp_sync, shared_prepare_scope
+from vllm_ascend.distributed.expert_transfer.global_store.shared import MappedExpertShard
 
 
 def test_callback_timing_counts_only_transfers_and_resets():
@@ -235,11 +236,32 @@ def _verify_tp_graph_rounds(binding, layer, manager, runtime, rank, size):
         _verify_native_rows(binding, view, binding.slot_to_expert)
 
 
-def _verify_tp2_staging(expert_factory, kind, rank):
-    layer, _ = expert_factory(kind, experts=12, ep_size=2, ep_rank=rank, experts_per_bank=1)
+def _prepare_tp2(expert_factory, kind, rank, pin_mode, direct):
+    options = dict(experts=12, ep_size=2, ep_rank=rank, experts_per_bank=1, pin_mode=pin_mode)
+    if direct:
+        # Let torch operations use CPU tensors while exercising the NPU loading branch.
+        class CpuAsNpu(str):
+            type = "npu"
+
+        module = "vllm_ascend.distributed.expert_transfer.expert_offload_manager"
+        with patch(f"{module}.torch", wraps=torch) as runtime:
+            runtime.device.return_value = CpuAsNpu("cpu")
+            layer, _ = expert_factory(kind, direct_shared_prepare=True, **options)
+        binding = layer._expert_offload_binding
+        assert binding.direct_shared_prepare
+        with patch(f"{module}.ExpertMapBuffer"), patch.object(torch.Tensor, "pin_memory", side_effect=AssertionError):
+            binding.initialize_storage(layer)
+        return binding
+
+    layer, _ = expert_factory(kind, **options)
     binding = layer._expert_offload_binding
     binding.initialize_storage(layer)
     binding.host_store.convert_to_native_layout(binding.adapter, "cpu")
+    return binding
+
+
+def _verify_tp2_staging(expert_factory, kind, rank, *, direct=False):
+    binding = _prepare_tp2(expert_factory, kind, rank, "staging", direct)
     expert_bytes = sum(item.expert_bytes for item in binding.host_store.prepared.values())
     binding.device = SimpleNamespace(type="npu")
     module = "vllm_ascend.distributed.expert_transfer.staged_transfer"
@@ -260,11 +282,8 @@ def _verify_tp2_staging(expert_factory, kind, rank):
             runtime.close()
 
 
-def _verify_tp2_all_pinned(expert_factory, kind, rank, *, fail=False):
-    layer, _ = expert_factory(kind, experts=12, ep_size=2, ep_rank=rank, pin_mode="all_pinned")
-    binding = layer._expert_offload_binding
-    binding.initialize_storage(layer)
-    binding.host_store.convert_to_native_layout(binding.adapter, "cpu")
+def _verify_tp2_all_pinned(expert_factory, kind, rank, *, fail=False, direct=False):
+    binding = _prepare_tp2(expert_factory, kind, rank, "all_pinned", direct)
     binding.device = SimpleNamespace(type="npu")
     registered, released = [], []
 
@@ -433,6 +452,14 @@ def test_eager_ep_real_processes(expert_factory, manager_factory, native_runtime
                 _verify_tp2_staging(expert_factory, kind, rank)
                 _verify_tp2_all_pinned(expert_factory, kind, rank)
                 _verify_tp2_all_pinned(expert_factory, kind, rank, fail=True)
+                with (
+                    shared_prepare_scope() as state,
+                    patch.object(MappedExpertShard, "publish", side_effect=AssertionError),
+                ):
+                    _verify_tp2_staging(expert_factory, kind, rank, direct=True)
+                    _verify_tp2_all_pinned(expert_factory, kind, rank, direct=True)
+                    _verify_tp2_all_pinned(expert_factory, kind, rank, direct=True, fail=True)
+                    assert not state.pending
                 _verify_tp2_dspark(expert_factory, manager_factory, kind, rank, log_wait=True)
                 module = "vllm_ascend.distributed.expert_transfer.eager_coordinator"
                 with patch(f"{module}.monotonic_ns") as clock, patch(f"{module}.logger.info") as log:

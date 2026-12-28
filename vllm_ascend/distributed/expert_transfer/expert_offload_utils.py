@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -12,9 +12,42 @@ import torch
 from .global_store.types import ExpertByteSpan, NativeExpertLayout
 
 if TYPE_CHECKING:
-    from vllm_ascend.distributed.expert_transfer.expert_offload_manager import ExpertOffloadManager
+    from vllm_ascend.distributed.expert_transfer.expert_offload_manager import ExpertOffloadManager, HostExpertStore
+    from vllm_ascend.distributed.expert_transfer.global_store.shared import MappedExpertShard
     from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+
+@dataclass
+class SharedPreparation:
+    """One synchronous model load. The coordinator takes ownership one layer at a time."""
+
+    scratch: torch.Tensor | None = None
+    staging_cpus: set[int] | None = None
+    pending: dict[HostExpertStore, MappedExpertShard] = field(default_factory=dict)
+
+
+_SHARED_PREPARATION: ContextVar[SharedPreparation] = ContextVar("expert_shared_preparation")
+
+
+@contextmanager
+def shared_prepare_scope():
+    state = SharedPreparation()
+    token = _SHARED_PREPARATION.set(state)
+    try:
+        yield state
+    finally:
+        _SHARED_PREPARATION.reset(token)
+        state.scratch = None
+        # A failed load or partial bootstrap can leave unpublished mappings.
+        for store, shard in state.pending.items():
+            store.prepared.clear()
+            shard.close()
+        state.pending.clear()
+
+
+def get_shared_preparation() -> SharedPreparation:
+    return _SHARED_PREPARATION.get()
 
 
 # Upstream creates ForwardContext inside execute_model. Scope the target manager

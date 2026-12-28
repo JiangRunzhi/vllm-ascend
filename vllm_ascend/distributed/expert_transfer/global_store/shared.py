@@ -53,14 +53,15 @@ class MappedExpertShard:
             raise ValueError("shared canonical fields must be nonempty and disjoint")
 
     @classmethod
-    def publish(cls, layer_key, store, *, local_touch=False):
+    def allocate(cls, layer_key, owner_layout, layouts):
+        """Allocate the final owner mapping without publishing any uninitialized bytes."""
         fields = []
         size = 0
-        for name, item in store.prepared.items():
-            if item.layout is None:
+        for name, layout in layouts.items():
+            if layout is None:
                 raise ValueError("shared publication requires prepared native layouts")
-            fields.append((name, item.layout, size))
-            size += store.num_experts * item.expert_bytes
+            fields.append((name, layout, size))
+            size += owner_layout.num_owned_experts * layout.expert_bytes
         if not size:
             raise ValueError("shared publication requires a prepared owner shard")
         fd = os.memfd_create("vllm-expert-owner", os.MFD_CLOEXEC)
@@ -69,9 +70,20 @@ class MappedExpertShard:
             os.ftruncate(fd, size)
             region = mmap.mmap(fd, size, access=mmap.ACCESS_WRITE)
             descriptor = SharedShardDescriptor(
-                layer_key, store.owner_layout, f"/proc/{os.getpid()}/fd/{fd}", size, tuple(fields)
+                layer_key, owner_layout, f"/proc/{os.getpid()}/fd/{fd}", size, tuple(fields)
             )
-            mapped = cls(descriptor, fd, region)
+            return cls(descriptor, fd, region)
+        except BaseException:
+            if region is not None:
+                region.close()
+            os.close(fd)
+            raise
+
+    @classmethod
+    def publish(cls, layer_key, store, *, local_touch=False):
+        layouts = {name: item.layout for name, item in store.prepared.items()}
+        mapped = cls.allocate(layer_key, store.owner_layout, layouts)
+        try:
             for name, item in mapped.prepared.items():
                 for row, expert_id in enumerate(store.owner_layout.expert_ids):
                     source = store.source(expert_id, name)
@@ -86,9 +98,7 @@ class MappedExpertShard:
                         item.data[row].copy_(source.byte_view)
             return mapped
         except BaseException:
-            if region is not None:
-                region.close()
-            os.close(fd)
+            mapped.close()
             raise
 
     @classmethod
