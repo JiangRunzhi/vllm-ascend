@@ -7,7 +7,7 @@ import os
 from collections.abc import Sequence
 from dataclasses import replace
 from functools import partial
-from itertools import takewhile
+from itertools import chain, takewhile
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
@@ -33,7 +33,7 @@ from .global_store.provider import ExpertSourceProvider, LocalExpertSourceProvid
 from .global_store.shared import MappedExpertShard
 from .global_store.types import ExpertByteSpan, ExpertLayerKey, NativeExpertLayout
 from .lrc_policy import LRCExpertCachePolicy
-from .multi_card_planner import ExpertResidency, Placement, plan_placement
+from .multi_card_planner import ExpertResidency, Placement, plan_placement, plan_resident_placement
 from .resident_substitution import ResidentSubstitution
 
 if TYPE_CHECKING:
@@ -606,12 +606,22 @@ class LayerOffloadBinding:
         )
         if timing is not None:
             timing.mark("merge")
-        routes.observe_lrc(self.lrc)
+        active = routes.observe_lrc(self.lrc)
         if timing is not None:
             timing.mark("lrc")
-        # Rank all global experts with the existing bulk LRC implementation:
-        # score, last-used step, then expert ID. Do not introduce an old policy
-        # API or approximate per-token EMA/window semantics with route counts.
+        capacity = previous.ep_size * previous.num_slots
+        if len(active) <= capacity and all(-1 not in row for row in previous.per_rank_experts):
+            victims = []
+            if any(previous.log2phy[eid] < 0 for eid in active):
+                residents = dict(enumerate(chain.from_iterable(previous.per_rank_experts)))
+                victims = self.lrc.choose_victims(0, residents, active, capacity, global_order=True)
+            if timing is not None:
+                timing.mark("eviction")
+            return plan_resident_placement(
+                routes.counts, active, previous, victims, balance_transfers=self.balance_transfers
+            )
+
+        # Keep the original admission/overflow diagnostics and empty-slot priority.
         eviction_order = self.lrc.choose_victims(
             0, dict(enumerate(range(self.num_experts))), protected=set(), count=self.num_experts
         )

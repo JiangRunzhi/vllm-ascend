@@ -129,10 +129,13 @@ class LRCExpertCachePolicy:
         slot_owner: dict[int, int],
         protected: set[int],
         count: int,
+        *,
+        global_order: bool = False,
     ) -> list[int]:
         """Return up to ``count`` resident experts ordered coldest first.
 
         Compute scores in bulk, breaking ties by last-used step and expert ID.
+        global_order projects the full vocabulary ordering onto these candidates.
         """
         if count < 0:
             raise ValueError("victim count must be >= 0")
@@ -153,9 +156,16 @@ class LRCExpertCachePolicy:
             - age.astype(np.float64) * self.age_weight
         )
 
+        if global_order and not np.all(np.isfinite(scores)):
+            # NaN is unordered: sorting a subset need not preserve the relative
+            # order of a full Python sort, even if the NaN is nonresident.
+            order = sorted(range(self.num_experts), key=lambda eid: self._victim_key(layer_idx, eid))
+            eligible = set(candidates)
+            return [eid for eid in order if eid in eligible][:count]
+
         candidate_ids = np.asarray(candidates, dtype=np.intp)
         candidate_scores = scores[candidate_ids]
-        if not np.all(np.isfinite(candidate_scores)):
+        if not global_order and not np.all(np.isfinite(candidate_scores)):
             # Preserve Python's existing ordering for non-finite scores.
             candidates.sort(key=lambda eid: self._victim_key(layer_idx, eid))
             return candidates[:count]

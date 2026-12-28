@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Binding integration: global planning is deterministic and cannot publish."""
 
+from copy import deepcopy
 from dataclasses import replace
 from unittest.mock import Mock
 
@@ -9,10 +10,10 @@ import pytest
 import torch
 
 from vllm_ascend.distributed.expert_transfer.expert_weight_transfer import TorchExpertTransfer
-from vllm_ascend.distributed.expert_transfer.global_routing import RankRoutingSnapshot
+from vllm_ascend.distributed.expert_transfer.global_routing import RankRoutingSnapshot, merge_rank_routes
 from vllm_ascend.distributed.expert_transfer.global_store.directory import CanonicalExpertDirectory
 from vllm_ascend.distributed.expert_transfer.global_store.provider import GlobalExpertSourceProvider
-from vllm_ascend.distributed.expert_transfer.multi_card_planner import ExpertResidency
+from vllm_ascend.distributed.expert_transfer.multi_card_planner import ExpertResidency, plan_placement
 
 
 @pytest.mark.parametrize("kind", ["mxfp4", "mxfp8"])
@@ -175,3 +176,55 @@ def test_overflow_observes_real_tokens_but_never_loads_or_publishes(expert_facto
     assert binding.lrc.layer_step(0) == 3
     assert binding.slot_to_expert == (0, 1)
     torch.testing.assert_close(binding.mapping.host_map, old_map)
+
+
+@pytest.mark.parametrize("ep_size", [2, 4])
+@pytest.mark.parametrize("balance", [False, True])
+@pytest.mark.parametrize("router_weight", [0.0, 0.3])
+def test_resident_placement_matches_full_order_history(expert_factory, ep_size, balance, router_weight):
+    layer, _ = expert_factory(
+        experts=384, slots=42, top_k=6, ep_size=ep_size, balance_transfers=balance, cache_router_weight=router_weight
+    )
+    binding = layer._expert_offload_binding
+    reference = deepcopy(binding.lrc)
+    previous = ExpertResidency.from_owner_shards(binding.layer_key, 384, ep_size, 42)
+    rng = np.random.default_rng(20261228)
+    for step in range(64):
+        snapshots = []
+        for rank in range(ep_size):
+            # Include idle rounds, all hits, repeated IDs, ties, churn and padding.
+            rows = 0 if step % 11 == 0 else int(rng.integers(0, 8))
+            pool = previous.per_rank_experts[rank] if step % 5 == 0 else range(384)
+            ids = rng.choice(pool, (rows, 6))
+            ids[:, -1] = ids[:, 0]
+            scores = rng.random((rows, 6), dtype=np.float32).tolist() if router_weight else None
+            snapshots.append(RankRoutingSnapshot(rank, ids.tolist(), scores))
+        binding.slot_to_expert = previous.per_rank_experts[0]
+        actual = binding.plan_global_expert_loads(snapshots[::-1], previous)
+        merged = merge_rank_routes(snapshots, ep_size=ep_size, num_experts=384, top_k=6)
+        merged.observe_lrc(reference)
+        order = reference.choose_victims(0, dict(enumerate(range(384))), set(), 384)
+        expected = plan_placement(merged.counts, previous, eviction_order=order, balance_transfers=balance)
+        assert actual == expected
+        for rank in range(ep_size):
+            assert actual.local_loads(rank) == expected.local_loads(rank)
+        if step % 5 == 0:
+            assert actual.residency is previous
+        state, baseline = binding.lrc.layer_states[0], reference.layer_states[0]
+        np.testing.assert_array_equal(state.ema, baseline.ema)
+        for name in ("freq", "step", "router_score", "last_used", "recent_queue"):
+            assert getattr(state, name) == getattr(baseline, name)
+        previous = actual.residency
+
+
+def test_resident_placement_projects_nonfinite_full_order(expert_factory):
+    layer, _ = expert_factory(experts=12, ep_size=2, cache_router_weight=1)
+    binding = layer._expert_offload_binding
+    previous = ExpertResidency(binding.layer_key, 12, ((5, 0), (9, 7)))
+    binding.slot_to_expert = previous.per_rank_experts[0]
+    binding.lrc.layer_states[0].router_score[:] = [0.8, 0.4, float("nan"), 0.2, 0.3, 0.1] * 2
+    snapshots = [RankRoutingSnapshot(0, ((3, 4),), ((0.1, 0.2),)), RankRoutingSnapshot(1, ())]
+    actual = binding.plan_global_expert_loads(snapshots, previous)
+    merged = merge_rank_routes(snapshots, ep_size=2, num_experts=12, top_k=2)
+    order = binding.lrc.choose_victims(0, dict(enumerate(range(12))), set(), 12)
+    assert actual == plan_placement(merged.counts, previous, eviction_order=order)

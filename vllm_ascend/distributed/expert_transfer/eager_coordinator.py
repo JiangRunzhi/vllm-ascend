@@ -25,6 +25,7 @@ from .global_store.provider import GlobalExpertSourceProvider, LocalExpertSource
 from .global_store.shared import MappedExpertShard, StagedExpertSourceProvider
 from .multi_card_planner import ExpertResidency
 from .staged_transfer import PACK_THREADS, StagedExpertTransfer, staging_bytes
+from .tensor_control import TensorControl
 
 CONTROL_TIMEOUT = timedelta(seconds=300)
 NS_PER_MS = 1_000_000
@@ -292,6 +293,7 @@ class EagerExpertCoordinator:
         identity = (socket.gethostname(), os.stat("/proc/self/ns/pid").st_ino, os.stat("/proc/self/ns/mnt").st_ino)
         if any(item != (identity, specs) for item in self.control.gather("bootstrap", (identity, specs))):
             raise ValueError("eager offload requires identical configuration and one container/PID namespace")
+        self.packets = TensorControl(self.control, self.bindings)
         first = self.bindings[0]
         if any(binding.pin_mode != first.pin_mode for binding in self.bindings):
             raise ValueError("layers sharing expert storage must use the same pin_mode")
@@ -465,7 +467,7 @@ class EagerExpertCoordinator:
         timing = self.timing if captured else None
         snapshot = None
         failure = None
-        real_rows = 0
+        rows = real_rows = 0
         try:
             if not captured:
                 if scores is None or scores.shape != ids.shape:
@@ -490,19 +492,19 @@ class EagerExpertCoordinator:
         previous = self.previous[binding.layer_name]
         if timing is not None:
             timing.mark("snapshot")
-        packets = self.control.gather(
-            ("routes", binding.layer_key, captured, resident_only, real_tokens if resident_only else None),
-            (failure, previous, snapshot, has_prefill and real_rows > 0),
+        snapshots, has_prefill = self.packets.routes(
+            binding,
+            failure,
+            previous,
+            snapshot,
+            prefill=has_prefill and real_rows > 0,
+            captured=captured,
+            resident_only=resident_only,
+            tokens=real_tokens,
+            rows=rows,
         )
         if timing is not None:
             timing.mark("routes_gather")
-        errors = [item[0] for item in packets if item[0]]
-        if errors:
-            raise RuntimeError("global expert routing failed: " + "; ".join(errors))
-        if any(item[1] != previous for item in packets):
-            raise RuntimeError("expert offload ranks disagree on the committed global residency")
-        snapshots = [item[2] for item in packets]
-        has_prefill = any(item[3] for item in packets)
         use_full = has_prefill or (not resident_only and not any(item.topk_ids for item in snapshots))
         if not resident_only:
             manager.has_prefill = has_prefill
@@ -518,14 +520,9 @@ class EagerExpertCoordinator:
             failure = self._failure(exc)
         if timing is not None:
             timing.mark("placement")
-        proposals = self.control.gather(
-            ("plan", binding.layer_key), (failure, use_full, None if placement is None else placement.residency)
-        )
+        self.packets.plan(binding, failure, use_full, placement)
         if timing is not None:
             timing.mark("plan_gather")
-        errors = [item[0] for item in proposals if item[0]]
-        if errors or any(item[1:] != proposals[0][1:] for item in proposals):
-            raise RuntimeError("global expert plans disagree or failed: " + "; ".join(errors))
         weights = None
         loads = ()
         failure = None
@@ -543,7 +540,7 @@ class EagerExpertCoordinator:
         # Same-host workers share the monotonic clock. Timestamp after the DMA
         # fence, before the existing READY gather, excluding its collective cost.
         arrival = (monotonic_ns(), len(loads)) if self.log_transfer_wait and not use_full else None
-        arrivals = self.control.check(("ready", binding.layer_key), failure, payload=arrival)
+        arrivals = self.packets.ready(binding, failure, arrival)
         if timing is not None:
             timing.mark("ready")
         if not use_full:

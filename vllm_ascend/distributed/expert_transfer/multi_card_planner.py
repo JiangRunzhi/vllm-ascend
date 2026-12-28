@@ -162,6 +162,40 @@ def plan_placement(
     return Placement(previous, residency, tuple(rank_load), unassigned)
 
 
+def plan_resident_placement(
+    counts: Sequence[int],
+    active: set[int],
+    previous: ExpertResidency,
+    victims: Sequence[int],
+    *,
+    balance_transfers: bool,
+) -> Placement:
+    """Place validated, capacity-fitting routes into an already full cache.
+
+    active comes from observing these exact counts' source rows. victims is
+    the global eviction order restricted to unprotected residents. Every new
+    occupant is protected, so each rank consumes its subsequence just once.
+    """
+    ordered = sorted(active, key=lambda eid: (-counts[eid], eid))
+    rank_of, rank_load = _assign_ranks(ordered, counts, previous, balance_transfers)
+    missing: list[list[int]] = [[] for _ in range(previous.ep_size)]
+    for eid in reversed(ordered):
+        if previous.log2phy[eid] < 0:
+            missing[rank_of[eid]].append(eid)
+    if not any(missing):
+        return Placement(previous, previous, tuple(rank_load), ())
+
+    rows = [list(row) for row in previous.per_rank_experts]
+    for eid in victims:
+        rank, slot = divmod(previous.log2phy[eid], previous.num_slots)
+        if missing[rank]:
+            rows[rank][slot] = missing[rank].pop()
+    if any(missing):
+        raise ValueError("insufficient resident victims for assigned expert loads")
+    residency = ExpertResidency(previous.layer_key, previous.num_experts, tuple(map(tuple, rows)))
+    return Placement(previous, residency, tuple(rank_load), ())
+
+
 def _assign_ranks(
     active: Sequence[int], counts: Sequence[int], previous: ExpertResidency, balance_transfers: bool
 ) -> tuple[dict[int, int], list[int]]:
