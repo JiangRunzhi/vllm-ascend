@@ -1,12 +1,61 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 
 from .global_store.provider import ExpertSourceProvider, LocalExpertSourceProvider
 
+if TYPE_CHECKING:
+    from .eager_coordinator import CallbackTiming
+
 ACL_MEMCPY_HOST_TO_DEVICE = 1
 ACL_MEMCPY_DEVICE_TO_DEVICE = 3
+
+
+class PinnedExpertAddresses:
+    """Per-layer H2D addresses for sealed, registered shards and fixed resident slots."""
+
+    def __init__(self, provider: ExpertSourceProvider, destination_weights: dict[str, torch.Tensor]):
+        if not provider.is_prepared or set(provider.tensor_names) != set(destination_weights):
+            raise ValueError("incomplete pinned expert tensor bundle")
+        self.provider = provider
+        self.sources = {}
+        self.slots = {}
+        for name, tensor in destination_weights.items():
+            size = provider.field_layout(name).expert_bytes
+            sources = []
+            pinned = set()
+            for expert_id in range(provider.num_experts):
+                span = provider.source(expert_id, name)
+                if span.nbytes != size:
+                    raise ValueError("canonical expert source byte count differs from its field layout")
+                # All rows of one mapped field share the registered allocation.
+                if id(span.allocation) not in pinned:
+                    if not span.allocation.is_pinned():
+                        raise ValueError("expert address cache requires pinned canonical Host bytes")
+                    pinned.add(id(span.allocation))
+                sources.append((span.data_ptr, span.allocation))
+            self.sources[name] = sources
+            base = TorchExpertTransfer._slot_pointer(tensor, 0, size)
+            self.slots[name] = tuple(base + slot * size for slot in range(tensor.shape[0]))
+
+    def resolve(self, name, tensor, size, expert_loads):
+        slots = self.slots[name]
+        # Check once per field, including in-place storage replacement or resize.
+        if tensor.shape[0] != len(slots) or TorchExpertTransfer._slot_pointer(tensor, 0, size) != slots[0]:
+            raise RuntimeError("resident storage changed after pinned expert address initialization")
+        sources = self.sources[name]
+        copies = []
+        for expert, slot in expert_loads:
+            if type(expert) is not int or not 0 <= expert < len(sources):
+                raise ValueError("invalid cached global expert ID")
+            if type(slot) is not int or not 0 <= slot < len(slots):
+                raise ValueError("invalid cached destination slot")
+            source, allocation = sources[expert]
+            copies.append((slots[slot], source, ACL_MEMCPY_HOST_TO_DEVICE, allocation))
+        return copies
 
 
 class TorchExpertTransfer:
@@ -28,6 +77,8 @@ class TorchExpertTransfer:
         resident_weights=None,
         resident_loads=(),
         stream=None,
+        addresses: PinnedExpertAddresses | None = None,
+        timing: CallbackTiming | None = None,
     ) -> None:
         if not expert_loads and not resident_loads:
             return
@@ -47,8 +98,11 @@ class TorchExpertTransfer:
                 resident_weights,
                 resident_loads,
                 require_pinned=batch_transfer is None,
+                addresses=addresses,
             )
             if batch_transfer is not None:
+                if timing is not None:
+                    timing.mark("params")
                 staging = batch_transfer.staging
                 if (
                     staging.device.type != "cpu"
@@ -59,9 +113,13 @@ class TorchExpertTransfer:
                 ):
                     raise ValueError("shared expert H2D requires an owned contiguous pinned uint8 staging buffer")
                 batch_transfer.copy(copy_parameters, stream if stream is not None else torch.npu.current_stream(device))
+                if timing is not None:
+                    timing.mark("staged_transfer")
                 return
             synchronize = stream is None
             stream = stream if stream is not None else torch.npu.current_stream(device)
+            if timing is not None:
+                timing.before_submit()
             try:
                 for dst_ptr, src_ptr, expert_bytes, direction in copy_parameters:
                     error = acl.rt.memcpy_async(
@@ -74,8 +132,12 @@ class TorchExpertTransfer:
                 # A failed partial batch must be drained before the pool can be reused.
                 stream.synchronize()
                 raise
+            if timing is not None:
+                timing.mark("submit")
             if synchronize:
                 stream.synchronize()
+                if timing is not None:
+                    timing.mark("sync")
             return
 
         if provider.is_prepared:
@@ -109,7 +171,14 @@ class TorchExpertTransfer:
 
     @staticmethod
     def _copy_parameters(
-        provider, destination_weights, expert_loads, resident_weights, resident_loads, *, require_pinned=False
+        provider,
+        destination_weights,
+        expert_loads,
+        resident_weights,
+        resident_loads,
+        *,
+        require_pinned=False,
+        addresses: PinnedExpertAddresses | None = None,
     ):
         if not provider.is_prepared or set(provider.tensor_names) != set(destination_weights):
             raise ValueError("expert copy requires a complete prepared native tensor bundle")
@@ -119,31 +188,36 @@ class TorchExpertTransfer:
         if resident_loads and set(resident_weights) != set(destination_weights):
             raise ValueError("resident and destination native tensor bundles differ")
 
+        if addresses is not None and (provider is not addresses.provider or resident_loads or not require_pinned):
+            raise ValueError("address cache requires the original pinned H2D provider")
         parameters: list[tuple[int, int, int, int]] = []
         for name, tensor in destination_weights.items():
             expert_bytes = provider.field_layout(name).expert_bytes
-            copies = []
-            for expert_id, slot in expert_loads:
-                span = provider.source(expert_id, name)
-                if span.nbytes != expert_bytes:
-                    raise ValueError("canonical expert source byte count differs from its field layout")
-                if require_pinned and not span.allocation.is_pinned():
-                    raise ValueError("asynchronous expert H2D requires pinned canonical or staged Host bytes")
-                copies.append((slot, span.data_ptr, ACL_MEMCPY_HOST_TO_DEVICE, span.allocation))
-            if resident_loads:
-                resident = resident_weights[name]
-                copies.extend(
-                    (
-                        dst,
-                        TorchExpertTransfer._slot_pointer(resident, src, expert_bytes),
-                        ACL_MEMCPY_DEVICE_TO_DEVICE,
-                        resident,
+            if addresses is not None:
+                copies = addresses.resolve(name, tensor, expert_bytes, expert_loads)
+            else:
+                copies = []
+                for expert_id, slot in expert_loads:
+                    span = provider.source(expert_id, name)
+                    if span.nbytes != expert_bytes:
+                        raise ValueError("canonical expert source byte count differs from its field layout")
+                    if require_pinned and not span.allocation.is_pinned():
+                        raise ValueError("asynchronous expert H2D requires pinned canonical or staged Host bytes")
+                    dst = TorchExpertTransfer._slot_pointer(tensor, slot, expert_bytes)
+                    copies.append((dst, span.data_ptr, ACL_MEMCPY_HOST_TO_DEVICE, span.allocation))
+                if resident_loads:
+                    resident = resident_weights[name]
+                    copies.extend(
+                        (
+                            TorchExpertTransfer._slot_pointer(tensor, dst, expert_bytes),
+                            TorchExpertTransfer._slot_pointer(resident, src, expert_bytes),
+                            ACL_MEMCPY_DEVICE_TO_DEVICE,
+                            resident,
+                        )
+                        for src, dst in resident_loads
                     )
-                    for src, dst in resident_loads
-                )
             previous_source = None
-            for slot, source, direction, allocation in copies:
-                destination_ptr = TorchExpertTransfer._slot_pointer(tensor, slot, expert_bytes)
+            for destination_ptr, source, direction, allocation in copies:
                 # Merge only adjacent rows within one source allocation and field.
                 if (
                     allocation is previous_source

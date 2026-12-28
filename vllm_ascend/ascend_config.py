@@ -668,6 +668,7 @@ class ExpertOffloadConfig:
     enable_eager_split: bool = Field(default=False, strict=True)
     balance_transfers: bool = False
     log_transfer_wait: bool = False
+    log_callback_timing: bool = Field(default=False, strict=True)
     log_h2h_stats: bool = Field(default=False, strict=True)
     # Per-bank byte capacity in aligned expert bundles for global_sharded NPU transfers.
     experts_per_bank: int = Field(default=2, ge=1, strict=True)
@@ -689,6 +690,8 @@ class ExpertOffloadConfig:
                 raise ValueError("expert_offload_config.log_h2h_stats requires host_storage.pin_mode=staging")
         if self.log_h2h_stats and self.host_storage.mode != "global_sharded":
             raise ValueError("expert_offload_config.log_h2h_stats requires global_sharded Host storage")
+        if self.log_callback_timing and self.host_storage.mode != "global_sharded":
+            raise ValueError("expert_offload_config.log_callback_timing requires global_sharded Host storage")
         if self.log_transfer_wait and self.host_storage.mode != "global_sharded":
             raise ValueError("expert_offload_config.log_transfer_wait requires global_sharded Host storage")
         if self.balance_transfers and self.host_storage.mode != "global_sharded":

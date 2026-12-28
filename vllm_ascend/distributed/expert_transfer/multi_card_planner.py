@@ -16,6 +16,8 @@ from .global_store.types import ExpertLayerKey
 
 
 def _integer(value: int, name: str) -> int:
+    if type(value) is int:
+        return value
     if isinstance(value, bool) or not isinstance(value, Integral):
         raise ValueError(f"{name} must be an integer")
     return int(value)

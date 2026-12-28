@@ -79,6 +79,64 @@ def _staging_affinity(cpus):
             os.sched_setaffinity(0, previous)
 
 
+class CallbackTiming:
+    """Host wall times for serialized graph callbacks, aggregated once per replay."""
+
+    STAGES = (
+        "setup", "snapshot", "routes_gather", "merge", "lrc", "eviction", "placement", "plan_gather",
+        "validate_loads", "params", "submit", "sync", "staged_transfer", "ready", "commit", "exit",
+        "pre_submit", "total",
+    )
+
+    def __init__(self, rank: int):
+        self.rank = rank
+        self.sums = dict.fromkeys(self.STAGES, 0)
+        self.counts = dict.fromkeys(self.STAGES, 0)
+        self.peak_ns = 0
+        self.peak_layer: str | None = None
+
+    def begin(self, layer_name: str) -> None:
+        self.layer_name = layer_name
+        self.start = self.last = monotonic_ns()
+
+    def mark(self, stage: str) -> None:
+        now = monotonic_ns()
+        self.sums[stage] += now - self.last
+        self.counts[stage] += 1
+        self.last = now
+
+    def before_submit(self) -> None:
+        self.mark("params")
+        elapsed = self.last - self.start
+        self.sums["pre_submit"] += elapsed
+        self.counts["pre_submit"] += 1
+        if elapsed > self.peak_ns:
+            self.peak_ns = elapsed
+            self.peak_layer = self.layer_name
+
+    def finish(self, last_layer: bool) -> None:
+        self.mark("exit")
+        self.sums["total"] += self.last - self.start
+        self.counts["total"] += 1
+        if not last_layer:
+            return
+        means = {k: round(v / self.counts[k] / 1000, 2) for k, v in self.sums.items() if self.counts[k]}
+        logger.info(
+            "[EXPERT-OFFLOAD-CALLBACK] rank=%d callbacks=%d transfers=%d mean_us=%s "
+            "max_pre_submit_us=%.2f slowest_layer=%s",
+            self.rank,
+            self.counts["total"],
+            self.counts["params"],
+            means,
+            self.peak_ns / 1000,
+            self.peak_layer,
+        )
+        for key in self.STAGES:
+            self.sums[key] = self.counts[key] = 0
+        self.peak_ns = 0
+        self.peak_layer = None
+
+
 class TransferWaitStats:
     """Cumulative READY arrival skew for one EP group on one host."""
 
@@ -192,6 +250,7 @@ class EagerExpertCoordinator:
         self.batch_transfer = None
         self.failed = False
         self.log_transfer_wait = self.bindings[0].log_transfer_wait
+        self.timing = CallbackTiming(control.rank) if self.bindings[0].log_callback_timing else None
         self.wait_stats = TransferWaitStats(control.size) if self.log_transfer_wait and control.rank == 0 else None
 
     @classmethod
@@ -373,6 +432,8 @@ class EagerExpertCoordinator:
         """Consume only the stream-ordered snapshots, never the next scheduler batch."""
         if self.failed:
             raise RuntimeError("distributed offload failed during a previous execution")
+        if self.timing is not None:
+            self.timing.begin(binding.layer_name)
         ids = binding.topk_ids_cpu[:count].view(-1, binding.top_k)
         scores = binding.topk_weights_cpu
         if scores is not None:
@@ -383,13 +444,18 @@ class EagerExpertCoordinator:
             # this callback. TorchExpertTransfer fences DMA before READY.
             torch.npu.set_device(binding.device)
             with torch.npu.stream(binding.manager.graph_load_stream):
+                if self.timing is not None:
+                    self.timing.mark("setup")
                 self._coordinate(binding, ids, scores, tokens, False, resident_only=True, captured=True)
+            if self.timing is not None:
+                self.timing.finish(binding is self.bindings[-1])
         except BaseException:
             self.failed = True
             raise
 
     def _coordinate(self, binding, ids, scores, real_tokens, has_prefill, *, resident_only, captured=False):
         manager = binding.manager
+        timing = self.timing if captured else None
         snapshot = None
         failure = None
         real_rows = 0
@@ -415,10 +481,14 @@ class EagerExpertCoordinator:
         except Exception as exc:
             failure = self._failure(exc)
         previous = self.previous[binding.layer_name]
+        if timing is not None:
+            timing.mark("snapshot")
         packets = self.control.gather(
             ("routes", binding.layer_key, captured, resident_only, real_tokens if resident_only else None),
             (failure, previous, snapshot, has_prefill and real_rows > 0),
         )
+        if timing is not None:
+            timing.mark("routes_gather")
         errors = [item[0] for item in packets if item[0]]
         if errors:
             raise RuntimeError("global expert routing failed: " + "; ".join(errors))
@@ -433,15 +503,19 @@ class EagerExpertCoordinator:
         failure = None
         try:
             if not use_full:
-                placement = binding.plan_global_expert_loads(snapshots, previous)
+                placement = binding.plan_global_expert_loads(snapshots, previous, timing)
                 use_full = not placement.fits_capacity
             if resident_only and use_full:
                 raise RuntimeError("admitted MC2 batch cannot switch to owner weights mid-forward")
         except Exception as exc:
             failure = self._failure(exc)
+        if timing is not None:
+            timing.mark("placement")
         proposals = self.control.gather(
             ("plan", binding.layer_key), (failure, use_full, None if placement is None else placement.residency)
         )
+        if timing is not None:
+            timing.mark("plan_gather")
         errors = [item[0] for item in proposals if item[0]]
         if errors or any(item[1:] != proposals[0][1:] for item in proposals):
             raise RuntimeError("global expert plans disagree or failed: " + "; ".join(errors))
@@ -454,7 +528,7 @@ class EagerExpertCoordinator:
                 manager.full_pool.drain()
             else:
                 loads = placement.local_loads(self.control.rank)
-                binding.materialize_resident(placement.per_rank_experts[self.control.rank], loads)
+                binding.materialize_resident(placement.per_rank_experts[self.control.rank], loads, timing)
                 weights = binding.resident
         except Exception as exc:
             failure = self._failure(exc)
@@ -463,10 +537,14 @@ class EagerExpertCoordinator:
         # fence, before the existing READY gather, excluding its collective cost.
         arrival = (monotonic_ns(), len(loads)) if self.log_transfer_wait and not use_full else None
         arrivals = self.control.check(("ready", binding.layer_key), failure, payload=arrival)
+        if timing is not None:
+            timing.mark("ready")
         if not use_full:
             binding.commit_resident(placement.per_rank_experts[self.control.rank])
             self.previous[binding.layer_name] = placement.residency
             binding.mapping.update_global(placement.log2phy)
+            if timing is not None:
+                timing.mark("commit")
             if self.wait_stats is not None and any(item.topk_ids for item in snapshots):
                 self.wait_stats.record(arrivals)
                 if binding is self.bindings[-1]:
@@ -479,6 +557,7 @@ class EagerExpertCoordinator:
             self.batch_transfer.close()
             self.batch_transfer = None
         for binding in self.bindings:
+            binding.pinned_addresses = None
             binding.source_provider = LocalExpertSourceProvider(binding.host_store, binding.layer_key)
             binding.host_store.prepared.clear()
         for shard in reversed(self.shards):

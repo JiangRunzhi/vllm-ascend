@@ -104,6 +104,7 @@ required. Other distributed runtime combinations remain guarded.
 | `experts_per_bank` | int | `2` | Positive integer. Sets the byte capacity of each of two pinned staging banks per `global_sharded` NPU worker, in units of the largest 64-byte-aligned expert bundle. A value of `1` keeps both banks. Ignored with `local` or `all_pinned`. |
 | `balance_transfers` | bool | `false` | Requires `global_sharded`. Place missing experts on ranks with the fewest new copies this layer, breaking ties by route count and rank. Existing hits stay in place. The default prioritizes route count. |
 | `log_h2h_stats` | bool | `false` | Requires `global_sharded` and `staging`. Log per-bank H2H time and per-thread minor page faults on each NPU rank at INFO level. Independent of `log_transfer_wait`. |
+| `log_callback_timing` | bool | `false` | Requires `global_sharded`. Log host callback stage times on each rank for graph decode. |
 | `log_transfer_wait` | bool | `false` | Requires `global_sharded`. Enable cumulative READY wait statistics and INFO logs on EP rank 0 independently of `balance_transfers`. |
 | `enable_eager_split` | bool | `false` | Split single-worker eager decode into at most four contiguous groups when this saves host-to-device expert copies. Requires `enabled=true` and `host_storage.mode=local`. |
 | `resident_substitution` | bool | `false` | During single-worker decode, allow a similarly scored resident expert to serve a miss. Requires `enabled=true` and `host_storage.mode=local`. The 4% band is fixed. |
@@ -128,6 +129,29 @@ per-thread deltas over the copy and can originate from either memory range.
 An unavailable counter or CPU is reported as `-1`. Small tails under 256 bytes
 use only the packer. Unused slots report zero time and faults and CPU `-1`.
 Enable this only for diagnosis because per-fill logging can perturb latency.
+
+With `log_callback_timing=true`, each rank logs one `[EXPERT-OFFLOAD-CALLBACK]`
+summary at the last bound layer of each graph pass, including warmup passes.
+`mean_us` reports host wall time per invocation of each stage. A callback
+without a local transfer contributes to `total` and the coordination stages
+but does not dilute the transfer averages. `transfers` counts callbacks
+with local work, not the number of experts or DMA descriptors.
+
+- `setup` and `snapshot` cover the coordinator entry, stream selection and route preparation.
+- `routes_gather`, `plan_gather` and `ready` include time waiting for peers.
+- `merge`, `lrc`, `eviction`, `placement` and `validate_loads` cover local processing.
+- `params` measures copy preparation. With `all_pinned`, `submit` covers the
+  asynchronous copy loop and `sync` covers the host stream fence. With
+  staging, `staged_transfer` covers the complete staging call instead.
+- `commit` covers map publication. `exit` includes stream restoration.
+- `pre_submit` measures coordinator entry through the start of the direct
+  H2D submission loop. `total` spans coordinator entry through stream restoration.
+  These two aggregates overlap the other stages. Neither includes callback
+  wakeup or the final summary log. Use a device trace for actual DMA start.
+
+With `all_pinned`, each worker caches registered source and resident slot
+addresses per layer at startup. The cache holds no extra weight copies.
+A change to resident storage requires reinitialization before further copies.
 
 With `log_transfer_wait=true`, EP rank 0 reports cumulative
 `[EXPERT-OFFLOAD-WAIT]` metrics during multi-worker resident decode.

@@ -13,11 +13,43 @@ import torch.distributed as dist
 
 from vllm_ascend.ascend_config import ExpertOffloadConfig
 from vllm_ascend.distributed.expert_transfer.eager_coordinator import (
+    CallbackTiming,
     EagerExpertCoordinator,
     ExpertOffloadControl,
     TransferWaitStats,
 )
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import requires_dp_sync
+
+
+def test_callback_timing_counts_only_transfers_and_resets():
+    module = "vllm_ascend.distributed.expert_transfer.eager_coordinator"
+    timer = CallbackTiming(1)
+    with patch(f"{module}.monotonic_ns", side_effect=range(0, 100000, 1000)), patch(f"{module}.logger.info") as log:
+        timer.begin("first")
+        timer.mark("setup")
+        timer.before_submit()
+        timer.mark("submit")
+        timer.mark("sync")
+        timer.finish(False)
+        log.assert_not_called()
+        timer.begin("second")
+        timer.mark("setup")
+        timer.finish(True)
+        _, rank, count, transfers, means, peak, layer = log.call_args.args
+        assert (rank, count, transfers, peak, layer) == (1, 2, 1, 2.0, "first")
+        assert means["pre_submit"] == 2.0 and means["total"] == 3.5
+        timer.begin("hit")
+        timer.finish(True)
+        assert log.call_args.args[2:] == (1, 0, {"exit": 1.0, "total": 1.0}, 0.0, None)
+
+
+def test_callback_timing_is_opt_in_and_requires_shared_storage():
+    assert not ExpertOffloadConfig().log_callback_timing
+    opts = {"enabled": True, "num_device_experts": 2, "log_callback_timing": True}
+    with pytest.raises(ValueError, match="log_callback_timing"):
+        ExpertOffloadConfig(**opts)
+    config = ExpertOffloadConfig(**opts, host_storage={"mode": "global_sharded"})
+    assert config.log_callback_timing and not config.log_transfer_wait
 
 
 def test_transfer_wait_alternating_fast_rank_and_all_hits(monkeypatch):
@@ -257,6 +289,7 @@ def _verify_tp2_all_pinned(expert_factory, kind, rank, *, fail=False):
             try:
                 assert runtime.batch_transfer is None
                 assert not hasattr(binding.source_provider, "batch_transfer")
+                assert binding.pinned_addresses.provider is binding.source_provider
                 assert len(registered) == 2
                 for expert_id in (0, 11):
                     for name in binding.adapter.output_names:
@@ -267,6 +300,7 @@ def _verify_tp2_all_pinned(expert_factory, kind, rank, *, fail=False):
                 _verify_native_rows(binding, SimpleNamespace(**binding.resident), (0, 11))
             finally:
                 runtime.close()
+        assert binding.pinned_addresses is None
         assert registered and sorted(released) == sorted(registered)
 
 
@@ -279,6 +313,7 @@ def _verify_tp2_dspark(expert_factory, manager_factory, kind, rank, *, log_wait)
     manager = manager_factory(layer)
     manager.tp_verify_width = 6
     binding = layer._expert_offload_binding
+    binding.log_callback_timing = log_wait
     binding.host_store.convert_to_native_layout(binding.adapter, "cpu")
     control = ExpertOffloadControl(dist.group.WORLD)
     runtime = EagerExpertCoordinator.bootstrap([binding], control)
@@ -294,7 +329,20 @@ def _verify_tp2_dspark(expert_factory, manager_factory, kind, rank, *, log_wait)
             manager.prepare_cache_observation(real, has_prefill=False)
             manager.prepare_eager_batch(num_tokens=real, has_prefill=False, is_dummy=False)
             if graph:
-                view, ids, scores, _ = binding.prepare_tp_graph(layer, logical, weights)
+                if log_wait:
+                    with patch("vllm_ascend.distributed.expert_transfer.eager_coordinator.logger.info") as log:
+                        view, ids, scores, _ = binding.prepare_tp_graph(layer, logical, weights)
+                    summaries = [call.args for call in log.call_args_list if "EXPERT-OFFLOAD-CALLBACK" in call.args[0]]
+                    assert len(summaries) == 1
+                    _, ep_rank, count, copies, means, _, _ = summaries[0]
+                    assert ep_rank == rank and count == 1
+                    stages = {"routes_gather", "lrc", "eviction", "placement", "plan_gather", "ready", "commit"}
+                    assert stages <= means.keys()
+                    if step == 1:
+                        assert copies == 1
+                        assert {"pre_submit", "params", "submit", "sync"} <= means.keys()
+                else:
+                    view, ids, scores, _ = binding.prepare_tp_graph(layer, logical, weights)
             else:
                 view, ids, scores, _ = binding.prepare(layer, logical, weights, use_mc2=True)
             observed += real

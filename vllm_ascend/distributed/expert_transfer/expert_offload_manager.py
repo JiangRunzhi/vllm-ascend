@@ -19,7 +19,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from .decode_groups import plan_eager_split
 from .expert_offload_config import ExpertOffloadTopology, validate_expert_offload_layer
 from .expert_offload_utils import ExpertMapBuffer, ExpertWeightView, PreparedExpertTensor, forward_scope
-from .expert_weight_transfer import TorchExpertTransfer
+from .expert_weight_transfer import PinnedExpertAddresses, TorchExpertTransfer
 from .global_routing import RankRoutingSnapshot, merge_rank_routes
 from .global_store.owner import ExpertOwnerLayout
 from .global_store.provider import ExpertSourceProvider, LocalExpertSourceProvider
@@ -30,6 +30,7 @@ from .resident_substitution import ResidentSubstitution
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.expert_transfer.dspark_expert_pool import DSparkExpertPool
+    from vllm_ascend.distributed.expert_transfer.eager_coordinator import CallbackTiming
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
 ACL_MEMCPY_DEVICE_TO_HOST = 2
@@ -268,6 +269,7 @@ class LayerOffloadBinding:
         self.enable_eager_split = expert_offload_config.enable_eager_split
         self.balance_transfers = expert_offload_config.balance_transfers
         self.log_transfer_wait = expert_offload_config.log_transfer_wait
+        self.log_callback_timing = expert_offload_config.log_callback_timing
         self.log_h2h_stats = expert_offload_config.log_h2h_stats
         self.experts_per_bank = expert_offload_config.experts_per_bank
         self.pin_mode = expert_offload_config.host_storage.pin_mode
@@ -282,6 +284,7 @@ class LayerOffloadBinding:
         self.manager: ExpertOffloadManager | None = None
         self._uses_dspark_expert_pool = False
         self.resident: dict[str, torch.Tensor] = {}
+        self.pinned_addresses: PinnedExpertAddresses | None = None
         self.mapping: ExpertMapBuffer | None = None
         self.topk_ids_cpu: torch.Tensor
         self.lrc = LRCExpertCachePolicy(
@@ -343,6 +346,7 @@ class LayerOffloadBinding:
     def initialize_storage(self, layer) -> None:
         self.host_store.copy_from_layer(layer, pin_memory=self.device.type == "npu")
         initial_experts = tuple(self.owner_layout.expert_ids[: self.num_slots])
+        self.pinned_addresses = None
         self.resident = self.adapter.load_experts(self.host_store, initial_experts, self.device)
         if self.device.type == "npu":
             torch.npu.current_stream(self.device).synchronize()
@@ -520,7 +524,10 @@ class LayerOffloadBinding:
         return tuple(slot_to_expert), expert_loads
 
     def plan_global_expert_loads(
-        self, snapshots: Sequence[RankRoutingSnapshot], previous: ExpertResidency
+        self,
+        snapshots: Sequence[RankRoutingSnapshot],
+        previous: ExpertResidency,
+        timing: CallbackTiming | None = None,
     ) -> Placement:
         """Observe one complete global round and propose residency, without I/O.
 
@@ -540,13 +547,19 @@ class LayerOffloadBinding:
         routes = merge_rank_routes(
             snapshots, ep_size=self.owner_layout.ep_size, num_experts=self.num_experts, top_k=self.top_k
         )
+        if timing is not None:
+            timing.mark("merge")
         routes.observe_lrc(self.lrc)
+        if timing is not None:
+            timing.mark("lrc")
         # Rank all global experts with the existing bulk LRC implementation:
         # score, last-used step, then expert ID. Do not introduce an old policy
         # API or approximate per-token EMA/window semantics with route counts.
         eviction_order = self.lrc.choose_victims(
             0, dict(enumerate(range(self.num_experts))), protected=set(), count=self.num_experts
         )
+        if timing is not None:
+            timing.mark("eviction")
         return plan_placement(
             routes.counts, previous, eviction_order=eviction_order, balance_transfers=self.balance_transfers
         )
@@ -604,14 +617,18 @@ class LayerOffloadBinding:
             provider.field_layout(name) != item.layout for name, item in self.host_store.prepared.items()
         ):
             raise ValueError("expert source provider has incompatible native tensor layouts")
+        addresses = None
+        if self.device.type == "npu" and self.pin_mode == "all_pinned" and self.owner_layout.ep_size > 1:
+            addresses = PinnedExpertAddresses(provider, self.resident)
         self.source_provider = provider
+        self.pinned_addresses = addresses
 
     def load_resident(self, slot_to_expert, expert_loads) -> None:
         """Single-worker load and commit; distributed READY keeps these separate."""
         self.materialize_resident(slot_to_expert, expert_loads)
         self.commit_resident(slot_to_expert)
 
-    def materialize_resident(self, slot_to_expert, expert_loads) -> None:
+    def materialize_resident(self, slot_to_expert, expert_loads, timing: CallbackTiming | None = None) -> None:
         """Validate and copy without publishing a local or global mapping."""
         slot_to_expert = tuple(slot_to_expert)
         if len(slot_to_expert) != self.num_slots or len(set(slot_to_expert)) != self.num_slots:
@@ -630,6 +647,8 @@ class LayerOffloadBinding:
         }
         if not changed.issubset(expert_loads):
             raise ValueError("resident map changes require a load for every changed slot")
+        if timing is not None:
+            timing.mark("validate_loads")
         TorchExpertTransfer.copy_experts(
             self.adapter,
             self.host_store,
@@ -637,6 +656,8 @@ class LayerOffloadBinding:
             expert_loads,
             self.device,
             source_provider=self.source_provider,
+            addresses=self.pinned_addresses,
+            timing=timing,
         )
 
     def commit_resident(self, slot_to_expert) -> None:
@@ -679,10 +700,10 @@ class LayerOffloadBinding:
         try:
             manager = cast(ExpertOffloadManager, self.manager)
             # Each graph supplies its own fixed length; unused tail entries are stale.
-            ids_cpu = self.topk_ids_cpu[:num_topk_ids]
             if self.owner_layout.ep_size > 1:
                 manager.eager_coordinator.update_graph(self, num_topk_ids)
                 return
+            ids_cpu = self.topk_ids_cpu[:num_topk_ids]
             selected_expert_ids = set(ids_cpu.tolist())
             observed = None
             assert self.observation_tokens_cpu is not None

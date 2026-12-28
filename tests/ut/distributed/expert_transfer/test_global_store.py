@@ -9,7 +9,7 @@ import torch
 
 from vllm_ascend.distributed.expert_transfer.expert_offload_manager import HostExpertStore
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import PreparedExpertTensor
-from vllm_ascend.distributed.expert_transfer.expert_weight_transfer import TorchExpertTransfer
+from vllm_ascend.distributed.expert_transfer.expert_weight_transfer import PinnedExpertAddresses, TorchExpertTransfer
 from vllm_ascend.distributed.expert_transfer.global_store.directory import CanonicalExpertDirectory
 from vllm_ascend.distributed.expert_transfer.global_store.owner import ExpertOwnerLayout
 from vllm_ascend.distributed.expert_transfer.global_store.provider import GlobalExpertSourceProvider
@@ -275,3 +275,60 @@ def test_native_copy_rejects_invalid_storage_and_resident_source_slots():
             None, None, destinations, (), "cpu", source_provider=provider,
             resident_weights=destinations, resident_loads=((2, 0),),
         )
+
+
+def test_cached_addresses_preserve_bytes_and_merge_boundaries(native_runtime, monkeypatch):
+    directory = make_directory(make_shard(0), make_shard(1))
+    directory.seal()
+    provider = GlobalExpertSourceProvider(directory)
+    backing = {name: torch.zeros(5, 2, 6) for name in NAMES}
+    destinations = {name: tensor[..., :3] for name, tensor in backing.items()}
+    # Rows 2 and 3 merge. Rows 3 and 4 are adjacent but belong to different chunks.
+    loads = ((2, 0), (3, 1), (4, 2), (7, 3), (8, 4))
+    expected = TorchExpertTransfer._copy_parameters(provider, destinations, loads, None, (), require_pinned=True)
+    assert len(expected) == 3 * len(NAMES)
+    addresses = PinnedExpertAddresses(provider, destinations)
+
+    def unexpected(*args):
+        pytest.fail("per-copy source lookup or pin check")
+
+    monkeypatch.setattr(provider, "source", unexpected)
+    monkeypatch.setattr(torch.Tensor, "is_pinned", unexpected)
+    assert TorchExpertTransfer._copy_parameters(
+        provider, destinations, loads, None, (), require_pinned=True, addresses=addresses
+    ) == expected
+    TorchExpertTransfer.copy_experts(
+        None, None, destinations, loads, "npu", source_provider=provider, addresses=addresses
+    )
+    assert native_runtime.calls[-1] == "sync"
+    for field, name in enumerate(NAMES):
+        actual = backing[name].view(torch.uint8).reshape(5, 48)
+        for expert, slot in loads:
+            assert actual[slot].tolist() == [expert * len(NAMES) + field] * 48
+
+
+def test_cached_addresses_reject_invalid_sources_slots_and_replaced_storage(native_runtime, monkeypatch):
+    directory = make_directory(make_shard(0), make_shard(1))
+    directory.seal()
+    provider = GlobalExpertSourceProvider(directory)
+    destinations = {name: torch.zeros(2, 2, 6) for name in NAMES}
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "is_pinned", lambda _: False)
+        with pytest.raises(ValueError, match="pinned canonical"):
+            PinnedExpertAddresses(provider, destinations)
+    addresses = PinnedExpertAddresses(provider, destinations)
+
+    def copy(loads, source=provider):
+        TorchExpertTransfer.copy_experts(
+            None, None, destinations, loads, "npu", source_provider=source, addresses=addresses
+        )
+
+    for loads in [((-1, 0),), ((12, 1),), ((0, -1),), ((1, 2),), ((0, 1), (1, 1))]:
+        with pytest.raises(ValueError):
+            copy(loads)
+    with pytest.raises(ValueError, match="original pinned"):
+        copy(((0, 0),), GlobalExpertSourceProvider(directory))
+    destinations[NAMES[-1]] = torch.zeros(2, 2, 6)
+    with pytest.raises(RuntimeError, match="resident storage changed"):
+        copy(((0, 0),))
+    assert not native_runtime.calls

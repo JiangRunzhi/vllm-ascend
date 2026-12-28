@@ -12,6 +12,14 @@ from vllm_ascend.distributed.expert_transfer.multi_card_planner import ExpertRes
 LAYER_KEY = ExpertLayerKey("test-model", "backbone", "model.layers.0.mlp.experts")
 
 
+def test_integer_fast_path_keeps_numpy_support_and_rejects_bool():
+    previous = ExpertResidency(LAYER_KEY, 4, ((0,), (1,)))
+    expected = plan_placement([0, 1, 0, 2], previous)
+    assert plan_placement(np.array([0, 1, 0, 2], dtype=np.int64), previous) == expected
+    with pytest.raises(ValueError, match="must be an integer"):
+        plan_placement([0, True, 0, 2], previous)
+
+
 def test_load_aware_cold_start_and_stable_ties():
     previous = ExpertResidency(LAYER_KEY, 8, ((-1, -1), (-1, -1)))
     plan = plan_placement([10, 8, 4, 2, 0, 0, 0, 0], previous)
