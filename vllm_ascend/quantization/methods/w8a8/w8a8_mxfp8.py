@@ -954,3 +954,14 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
             # dimension, which requires contiguous HCCL inputs.
             layer.weight.data = layer.weight.data.contiguous()
             layer.weight_scale.data = layer.weight_scale.data.contiguous()
+
+
+@register_scheme("W8A8_FP8", "ds_linear")
+class AscendW8A8FP8BlockDSDynamicLinearMethod(AscendW8A8MXFP8DSDynamicLinearMethod):
+    def __init__(self):
+        vllm_config = get_current_vllm_config()
+        quant_description = getattr(vllm_config.quant_config, "quant_description", None) or {}
+        group_size = quant_description.get("group_size", 128)
+        if type(group_size) is not int or group_size != 128:
+            raise ValueError("DeepSeek W8A8_FP8 requires group_size=128.")
+        super().__init__([group_size, group_size])

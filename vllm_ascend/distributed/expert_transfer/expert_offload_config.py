@@ -188,16 +188,16 @@ def validate_expert_offload_config(
             and getattr(draft_hf_config, "model_type", None) == "glm5_next_mtp"
             and getattr(draft_hf_config, "architectures", None) == ["Glm5NextMTPModel"]
         )
+        same_checkpoint = draft_model_config is not None and draft_model_config.model == vllm_config.model_config.model
         if (
             draft_model_config is None
-            or draft_model_config.model != vllm_config.model_config.model
             or not speculative_config.enforce_eager
             or speculative_config.enable_adaptive_verification
-            or not (is_dspark or is_glm_mtp)
+            or not (is_dspark or (is_glm_mtp and same_checkpoint))
         ):
             raise ValueError(
-                "expert offload speculative_config supports only checkpoint-native DeepSeek V4/V4.1 DSpark "
-                "or GLM-5.3-Flash MTP, with eager drafting and fixed verification"
+                "expert offload speculative_config supports DeepSeek V4/V4.1 DSpark "
+                "or checkpoint-native GLM-5.3-Flash MTP, with eager drafting and fixed verification"
             )
     weight_offload_config = vllm_config.offload_config
     if weight_offload_config.uva.cpu_offload_gb or weight_offload_config.prefetch.offload_group_size:
@@ -220,6 +220,8 @@ def validate_expert_offload_config(
 
     if expert_offload_config.host_storage.mode == "global_sharded":
         topology = resolve_expert_offload_topology(expert_offload_config, parallel_config)
+        if speculative_config is not None and not same_checkpoint:
+            raise ValueError("global_sharded expert offload requires checkpoint-native DSpark")
         if topology.expert_parallel_size == 1:
             raise ValueError(
                 "global_sharded eager offload requires TP>1 with DP=1 or TP=1 with DP>1; "

@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import ctypes
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
@@ -16,6 +17,36 @@ if TYPE_CHECKING:
     from vllm_ascend.distributed.expert_transfer.global_store.shared import MappedExpertShard
     from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+
+class NativePinnedHostBuffer:
+    def __init__(self, size: int):
+        if size <= 0:
+            raise ValueError("native pinned host allocation must be positive")
+        import acl  # type: ignore[import-not-found]
+
+        self._ptr, error = acl.rt.malloc_host(size)
+        if error:
+            self._ptr = None
+            raise RuntimeError(f"native pinned host allocation of {size} bytes failed: ACL error {error}")
+        self._buffer = (ctypes.c_uint8 * size).from_address(self._ptr)
+        self.tensor = torch.frombuffer(self._buffer, dtype=torch.uint8)
+
+    def close(self) -> None:
+        ptr, self._ptr = self._ptr, None
+        if ptr is None:
+            return
+        self.tensor = None
+        self._buffer = None
+        import acl  # type: ignore[import-not-found]
+
+        error = acl.rt.free_host(ptr)
+        if error:
+            raise RuntimeError(f"native pinned host release failed: ACL error {error}")
+
+    def __del__(self, _suppress=suppress):
+        with _suppress(Exception):
+            self.close()
 
 
 @dataclass
@@ -169,7 +200,10 @@ def expert_offload_weights(layer, ascend_config):
     from .expert_offload_method import ExpertOffloadMoEMethod
 
     layer.quant_method = ExpertOffloadMoEMethod(layer.quant_method, layer.moe_config, expert_offload_config)
-    binding_options = {}
+    binding_options = {
+        "cache_stats_log_interval": expert_offload_config.cache_stats_log_interval,
+        "substitution_band": expert_offload_config.substitution_band,
+    }
     if expert_offload_config.host_storage.mode == "global_sharded":
         from vllm.config import get_current_vllm_config
         from vllm.distributed import get_ep_group
@@ -183,7 +217,14 @@ def expert_offload_weights(layer, ascend_config):
             "ep_rank": get_ep_group().rank_in_group,
             "layer_key": ExpertLayerKey(str(config.model_config.model), "backbone", layer.layer_name),
         }
-    layer._expert_offload_binding = LayerOffloadBinding(
+    from vllm_ascend.quantization.quant_type import QuantType
+
+    binding_class = LayerOffloadBinding
+    if layer.quant_method.quant_method.quant_type == QuantType.W2A8:
+        from .w2a8_expert_offload import W2A8LayerOffloadBinding
+
+        binding_class = W2A8LayerOffloadBinding
+    layer._expert_offload_binding = binding_class(
         layer, layer.quant_method.quant_method, expert_offload_config, **binding_options
     )
 

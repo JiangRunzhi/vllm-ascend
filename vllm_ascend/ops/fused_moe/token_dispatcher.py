@@ -59,9 +59,7 @@ EXPERT_TOKEN_NUMS_TYPE_COUNT = 1
 
 
 def _get_expert_token_nums_type(token_dispatch_input: MoETokenDispatchInput) -> int:
-    # grouped_matmul_swiglu_quant_v2 consumes per-expert counts; existing
-    # MC2 grouped-matmul paths consume prefix sums.
-    if token_dispatch_input.quant.use_w4a8_per_channel_gmm_swiglu:
+    if token_dispatch_input.quant.mc2_uses_token_counts:
         return EXPERT_TOKEN_NUMS_TYPE_COUNT
     return EXPERT_TOKEN_NUMS_TYPE_CUMSUM
 
@@ -180,7 +178,7 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         if comm_quant_mode is not None:
             quant_mode = comm_quant_mode
         elif token_dispatch_input.quant.dispatch_with_quant:
-            quant_mode = 4 if self.need_shared_expert_args and token_dispatch_input.quant.is_mxfp else 2
+            quant_mode = 4 if self.need_shared_expert_args and token_dispatch_input.quant.uses_mxfp_act_dispatch else 2
         else:
             quant_mode = 0
         self.moe_expert_num = len(expert_map) + global_redundant_expert_num
@@ -218,7 +216,7 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         # Only dispatch-enabled MXFP paths pass y_dtype through MC2.
         if (
             self.need_shared_expert_args
-            and (token_dispatch_input.quant.is_mxfp or token_dispatch_input.quant.is_fp8)
+            and (token_dispatch_input.quant.uses_mxfp_act_dispatch or token_dispatch_input.quant.is_fp8)
             and token_dispatch_input.quant.dispatch_with_quant
         ):
             y_dtype = torch.float8_e4m3fn
@@ -304,7 +302,9 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         #   to that value regardless of quant_type
         # - A5 MXFP communication uses quant_mode=4 only for W8A8MXFP currently.
         combine_quant_mode = get_ascend_config().combine_quant_mode
-        if combine_quant_mode:
+        if not combine_metadata.quant.supports_mc2_combine_quant:
+            quant_mode = 0
+        elif combine_quant_mode:
             quant_mode = combine_quant_mode
         elif comm_quant_mode is not None:
             quant_mode = comm_quant_mode
@@ -393,7 +393,7 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
                 dynamic_scale=dynamic_scale,
             )
             with_quant = False
-        is_mxfp = token_dispatch_input.quant.is_mxfp
+        is_mxfp = token_dispatch_input.quant.uses_mxfp_act_dispatch
         hidden_states = token_dispatch_input.hidden_states
         topk_weights = token_dispatch_input.topk_weights
         topk_ids = token_dispatch_input.topk_ids
@@ -549,7 +549,7 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
         self,
         token_dispatch_input: MoETokenDispatchInput,
     ):
-        use_mxfp_quant = token_dispatch_input.quant.is_mxfp
+        use_mxfp_quant = token_dispatch_input.quant.uses_mxfp_act_dispatch
         with_quant = token_dispatch_input.quant.dispatch_with_quant
         if has_lora(self.lora_context) and token_dispatch_input.quant.is_quant:
             validate_quant_moe_lora_activation_input(

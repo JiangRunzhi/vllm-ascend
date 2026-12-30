@@ -183,10 +183,29 @@ def _load_dspark_model_with_target_quant(target_model, vllm_config):
     # same-checkpoint drafts; self-contained drafts keep their own quant.
     speculative_config = vllm_config.speculative_config
     draft_model_config = speculative_config.draft_model_config
-    inherits_target_quant = draft_model_config.model == vllm_config.model_config.model
+    target_description = getattr(vllm_config.quant_config, "quant_description", {})
+    is_w2a8 = target_description.get("model_quant_type") == "W2A8"
+    same_checkpoint = draft_model_config.model == vllm_config.model_config.model
+    force_unquantized = same_checkpoint and is_w2a8
+    inherits_target_quant = (
+        same_checkpoint and "MistralLarge4DSparkModel" not in draft_model_config.architectures and not is_w2a8
+    )
     spec_pp_support = resolve_spec_pp_support(vllm_config)
+    original_draft_quantization = None
+    draft_quantization_overridden = False
+    if not same_checkpoint:
+        hf_quantization = getattr(getattr(draft_model_config, "hf_config", None), "quantization_config", None)
+        if isinstance(hf_quantization, dict) and hf_quantization.get("quant_method"):
+            quantization = hf_quantization["quant_method"]
+            if quantization == "fp8" and getattr(draft_model_config.hf_config, "expert_dtype", None) == "fp4":
+                quantization = "deepseek_v4_fp8"
+            original_draft_quantization = draft_model_config.quantization
+            draft_model_config.quantization = quantization
+            draft_quantization_overridden = True
     if inherits_target_quant:
         model_utils.get_draft_quant_config = lambda _vllm_config: vllm_config.quant_config
+    elif force_unquantized:
+        model_utils.get_draft_quant_config = lambda _vllm_config: None
     eagle_utils.maybe_share_target_embed = _pp_safe_maybe_share_target_embed
     try:
         # Native draft loading already sets PP=1, but still reads the target's
@@ -198,7 +217,9 @@ def _load_dspark_model_with_target_quant(target_model, vllm_config):
             return _original_load_dspark_model(target_model, vllm_config)
     finally:
         eagle_utils.maybe_share_target_embed = _original_maybe_share_target_embed
-        if inherits_target_quant:
+        if draft_quantization_overridden:
+            draft_model_config.quantization = original_draft_quantization
+        if inherits_target_quant or force_unquantized:
             model_utils.get_draft_quant_config = _original_get_draft_quant_config
 
 

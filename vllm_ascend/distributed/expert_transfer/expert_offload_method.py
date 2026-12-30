@@ -32,9 +32,10 @@ class ExpertOffloadMoEMethod(AscendFusedMoEMethod):
                 "selected quantization method does not support expert offload; "
                 "a supported Ascend quantized routed-expert scheme is required"
             )
-        if native_method.quant_method.quant_type not in (QuantType.W4A8MXFP, QuantType.W8A8MXFP):
+        if native_method.quant_method.quant_type not in (QuantType.W2A8, QuantType.W4A8MXFP, QuantType.W8A8MXFP):
             raise ValueError(
-                f"expert offload supports only W4A8-MXFP and W8A8-MXFP; got {native_method.quant_method.quant_type}"
+                "expert offload supports only W2A8, W4A8-MXFP and W8A8-MXFP; "
+                f"got {native_method.quant_method.quant_type}"
             )
         super().__init__(native_method.quant_method, moe_config)
         self.expert_offload_config = expert_offload_config

@@ -142,6 +142,24 @@ def test_the_substitution_switch_needs_offload_and_defaults_off():
             ExpertOffloadConfig(**options)
 
 
+def test_substitution_band_and_stats_interval_are_typed_public_config():
+    config = ExpertOffloadConfig(
+        enabled=True,
+        num_device_experts=144,
+        resident_substitution=True,
+        substitution_band=0.1,
+        cache_stats_log_interval=100,
+        decode_copy_overlap_enabled=True,
+    )
+    assert config.substitution_band == 0.1
+    assert config.cache_stats_log_interval == 100
+    assert config.decode_copy_overlap_enabled is True
+    with pytest.raises(ValueError, match="substitution_band"):
+        ExpertOffloadConfig(substitution_band=0)
+    with pytest.raises(ValueError, match="cache_stats_log_interval"):
+        ExpertOffloadConfig(cache_stats_log_interval=-1)
+
+
 @pytest.mark.parametrize(
     "options", [{"enabled": True, "num_device_experts": 4}, {"enabled": "true", "num_device_experts": "4"}]
 )
@@ -391,8 +409,6 @@ def test_pool_validation_runs_during_config_derivation():
         ("cache_ema_weight", 0.5),
         ("cache_router_weight", 0.3),
         ("cache_age_weight", 0.01),
-        ("cache_stats_log_interval", 0),
-        ("substitution_band", 0.04),
         ("resident_substitution_threshold", 0.04),
     ],
 )

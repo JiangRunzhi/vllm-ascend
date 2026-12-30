@@ -53,6 +53,8 @@ from vllm_ascend.utils import (
 from ..methods import get_scheme_class
 from ..utils import is_fused_moe_layer
 
+_MODELSLIM_METADATA_KEYS = frozenset({"optional", "model_quant_type", "group_size", "version", "metadata"})
+
 _MOE_WEIGHT_LOADER_NAME_MAP = {
     "w13_scale_bias": "w13_scale",
     "w2_scale_bias": "w2_scale",
@@ -531,6 +533,17 @@ class AscendModelSlimConfig(QuantizationConfig):
         self._mapper_applied = False
         self._add_kvcache_quant_metadata()
 
+    def _is_w2a8(self) -> bool:
+        return isinstance(self.quant_description, dict) and self.quant_description.get("model_quant_type") == "W2A8"
+
+    def get_allowed_moe_comm_types(self, vllm_config: Any):
+        if not self._is_w2a8():
+            return None
+        scheme_cls = get_scheme_class("W2A8", "moe")
+        if scheme_cls is None:
+            return None
+        return scheme_cls.get_allowed_moe_comm_types(vllm_config)
+
     def __repr__(self) -> str:
         return "AscendModelSlimConfig:\n" + super().__repr__()
 
@@ -594,13 +607,17 @@ class AscendModelSlimConfig(QuantizationConfig):
         self._mapper_applied = True
 
         if self.quant_description:
-            optional_metadata = self.quant_description.get("optional")
-            layer_descriptions = {
-                name: description for name, description in self.quant_description.items() if name != "optional"
-            }
-            self.quant_description = hf_to_vllm_mapper.apply_dict(layer_descriptions)
-            if optional_metadata is not None:
-                self.quant_description["optional"] = optional_metadata
+            is_w2a8 = self._is_w2a8()
+            preserved = {}
+            layer_descriptions = {}
+            for name, value in self.quant_description.items():
+                if name in _MODELSLIM_METADATA_KEYS or (is_w2a8 and ".ffn.experts." in name):
+                    preserved[name] = value
+                else:
+                    layer_descriptions[name] = value
+            mapped = hf_to_vllm_mapper.apply_dict(layer_descriptions)
+            mapped.update(preserved)
+            self.quant_description = mapped
             self._add_kvcache_quant_metadata()
             logger.info("Applied hf_to_vllm_mapper to quant_description keys")
 
@@ -828,7 +845,7 @@ class AscendModelSlimConfig(QuantizationConfig):
         elif model_type == "kimi_k3_mtp":
             # MTP uses the same MLA pair without the target's KDA mappings.
             self.packed_modules_mapping["fused_qkv_a_proj"] = ["q_a_proj", "kv_a_proj_with_mqa"]
-        if "experts" not in self.packed_modules_mapping:
+        if not self._is_w2a8() and "experts" not in self.packed_modules_mapping:
             shard_names: set[str] = set()
             for key in self.quant_description:
                 m = re.search(r"\.experts\.\d+\.(\w+)\.weight$", key)
@@ -847,6 +864,13 @@ class AscendModelSlimConfig(QuantizationConfig):
 
         vllm_config = get_current_vllm_config()
         model_type = vllm_config.model_config.hf_config.model_type
+
+        if self._is_w2a8() and is_fused_moe_layer(layer):
+            scheme_cls = get_scheme_class("W2A8", "moe")
+            if scheme_cls is None:
+                raise NotImplementedError("No registered W2A8 MoE scheme.")
+            scheme = scheme_cls.from_modelslim_config(self.quant_description, layer, prefix, vllm_config)
+            return AscendFusedMoEMethod(scheme, layer.moe_config)
 
         if model_type in ["minimax", "minimax_m2"]:
             # Adapt to Minimax architecture: update layer names to MoE convention
@@ -916,7 +940,7 @@ class AscendModelSlimConfig(QuantizationConfig):
                 return AscendUnquantizedLinearMethod()
             layer_type = (
                 "ds_linear"
-                if model_type in ("deepseek_v4", "deepseek_v41") and quant_type == "W8A8_MXFP8"
+                if model_type in ("deepseek_v4", "deepseek_v41") and quant_type in ("W8A8_MXFP8", "W8A8_FP8")
                 else "linear"
             )
             scheme = create_scheme_for_layer(quant_type, prefix, layer_type)

@@ -56,6 +56,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `enable_force_eplb`                 | bool | `False` | Force a deterministic round-robin expert routing to measure the EPLB performance ceiling. **Analysis and profiling only — never enable in production.** It replaces the real MoE router output, so model results and accuracy are invalid. |
 | `multistream_overlap_shared_expert` | bool | `False` | Whether to enable multi-stream shared expert. This option only takes effect on MoE models with shared experts. |
 | `enable_cpu_binding`                | bool | `True`  | Enables Ascend-native CPU binding on ARM servers. Set to `False` to disable. See [CPU Binding](../feature_guide/cpu_binding.md). |
+| `dspark_draft_basis` | str or null | `null` | Optional basis transform for a DeepSeek V4 DSpark draft loaded from a different checkpoint. `auto` fits the transform from target and draft embeddings, or supply a saved basis file. Leave unset for a same-checkpoint draft. |
 | `pa_shape_list`                     | list | `[]`    | The custom shape list of page attention ops.                                                              |
 | `enable_kv_nz`                      | bool | `False` | Whether to enable KV cache NZ layout. This option only takes effect on models using MLA (e.g., DeepSeek).                                      |
 | `kv_pool_range_debug`               | bool | `False` | Emit JSON audit logs for KV pool whole-key operations, per-layer ranges, and commits. Use instead of the legacy `VLLM_ASCEND_KVPOOL_RANGE_DEBUG` environment variable; keep disabled during normal operation to avoid per-layer logging overhead. |
@@ -86,7 +87,7 @@ The details of each configuration option are as follows:
 
 Expert offload keeps part of the MoE expert weights in CPU memory and loads
 selected experts onto the device. It requires ModelRunner V2, compatible A5
-W4A8MXFP or W8A8MXFP expert layers, and Ascend 950 hardware.
+W2A8, W4A8MXFP or W8A8MXFP expert layers, and Ascend 950 hardware.
 
 The single-worker path remains available. The distributed eager runtime connects
 static owner shards, shared native byte sources, ordered LRC observation and the
@@ -108,7 +109,10 @@ required. Other distributed runtime combinations remain guarded.
 | `log_callback_timing` | bool | `false` | Requires `global_sharded`. Log host callback stage times on each rank for graph decode. |
 | `log_transfer_wait` | bool | `false` | Requires `global_sharded`. Enable cumulative READY wait statistics and INFO logs on EP rank 0 independently of `balance_transfers`. |
 | `enable_eager_split` | bool | `false` | Split single-worker eager decode into at most four contiguous groups when this saves host-to-device expert copies. Requires `enabled=true` and `host_storage.mode=local`. |
-| `resident_substitution` | bool | `false` | During single-worker decode, allow a similarly scored resident expert to serve a miss. Requires `enabled=true` and `host_storage.mode=local`. The 4% band is fixed. |
+| `resident_substitution` | bool | `false` | During single-worker decode, allow a similarly scored resident expert to serve a miss. Requires `enabled=true` and `host_storage.mode=local`. |
+| `substitution_band` | float | `0.04` | Relative substitution band in `(0,1]`. A missing route is eligible below `(1 + band)` times the routing boundary; resident stand-ins score within `[(1 - band), 1]` times that boundary. Use `0.1` for a 10% band. |
+| `cache_stats_log_interval` | int | `0` | Emit per-layer unique/reference hit rates and H2D counters every N observed layer calls. `0` disables periodic cache logging. |
+| `decode_copy_overlap_enabled` | bool | `false` | Use a dedicated copy stream for local resident-expert H2D in eager and FULL_DECODE_ONLY decode. The copy stream waits for prior compute before overwriting a slot, and compute waits for the copy before using new weights or maps. |
 | `protected_positions` | int or null | `null` | Leading protected verification positions, including the anchor. Range: `1` through `num_speculative_tokens + 1`. Set together with `suffix_experts` to enable expert-pool routing. |
 | `suffix_experts` | int or null | `null` | Candidates contributed by each restricted verification row, from `0` through the supported router's TopK. Each row still selects TopK experts from the shared pool. |
 
@@ -196,9 +200,10 @@ still counts all padded rows. For top-6 and five draft tokens, one unpadded
 verification needs at least 36 slots. Prefill, draft layers and full-pool
 fallbacks do not use resident substitution. Distributed offload rejects this switch.
 
-The boundary is the (top-k + 1)th ranking score, clamped to zero. A missing
-expert scoring below 104% of the boundary can be served by an unselected
-resident scoring between 96% and 100% of it. The routing weights stay unchanged.
+The boundary is the (top-k + 1)th ranking score, clamped to zero. With
+`substitution_band=b`, a missing expert scoring below `(1 + b)` times the boundary
+can be served by an unselected resident scoring between `(1 - b)` and `1` times
+that boundary. The default `b=0.04`; set `b=0.1` for the 10% experiment. The routing weights stay unchanged.
 The replacement must cover every real row using the missing expert. Cache
 history follows the original routes. Scoring and copying the additional scores
 to the host can offset the savings from fewer weight transfers.
@@ -275,7 +280,7 @@ There is no separate `enable_multi_card`, EP-size override, or global-capacity s
 Transport/backing/graph backend keys from the source branch remain unsupported
 and are rejected rather than silently ignored. Graph execution still uses the
 existing upstream compilation configuration; no duplicate graph switch is added.
-Cache tuning remains internal to `LayerOffloadBinding`.
+LRC weighting remains internal to `LayerOffloadBinding`; `cache_stats_log_interval` controls observability only.
 
 The configuration regression and later hardware validation plan is documented in
 [Expert offload topology validation](../../developer_guide/Design_Documents/expert_offload_topology.md).

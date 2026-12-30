@@ -450,6 +450,12 @@ def _select_capacity_and_world_size_moe_comm_method(
     return MoECommType.ALLTOALL
 
 
+def get_allowed_moe_comm_types(vllm_config: VllmConfig | None) -> frozenset[MoECommType] | None:
+    quant_config = getattr(vllm_config, "quant_config", None)
+    getter = getattr(quant_config, "get_allowed_moe_comm_types", None)
+    return getter(vllm_config) if callable(getter) else None
+
+
 _MOE_COMM_SELECTORS = {
     MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY: _select_capacity_and_expert_density_moe_comm_method,
     MoECommPolicy.FUSED_OR_CAPACITY: _select_fused_or_capacity_moe_comm_method,
@@ -500,6 +506,15 @@ def select_moe_comm_method(
         # is a single fused C++ op. This covers both normal model
         # forward and _dummy_run during profile_run.
         moe_comm_type = MoECommType.ALLTOALL
+    elif not is_draft_model and (allowed := get_allowed_moe_comm_types(vllm_config)) is not None:
+        moe_comm_type = MoECommType.ALLGATHER
+        if (
+            MoECommType.MC2 in allowed
+            and num_tokens is not None
+            and mc2_tokens_capacity is not None
+            and 0 < num_tokens <= mc2_tokens_capacity
+        ):
+            moe_comm_type = MoECommType.MC2
     elif moe_comm_policy is MoECommPolicy.ALLGATHER:
         moe_comm_type = MoECommType.ALLGATHER
     else:

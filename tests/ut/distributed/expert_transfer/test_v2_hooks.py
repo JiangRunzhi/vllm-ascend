@@ -308,7 +308,7 @@ def test_offload_layer_preserves_native_resolution_and_draft(quant_methods, monk
     q.scheme.get_dynamic_quant_param.assert_called_once_with(6, 2, 3, torch.float32)
     q.scheme.validate_weight_shapes.assert_called_once_with(layer, 2)
     if offloaded:
-        q.binding.assert_called_once_with(layer, q.scheme, config)
+        q.binding.assert_called_once_with(layer, q.scheme, config, cache_stats_log_interval=0, substitution_band=0.04)
         method.process_weights_after_loading(layer)
         q.binding.return_value.initialize_storage.assert_called_once_with(layer)
         q.scheme.process_weights_after_loading.assert_not_called()

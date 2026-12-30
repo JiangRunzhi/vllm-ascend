@@ -664,8 +664,11 @@ class ExpertOffloadConfig:
     # Protected positions include the anchor; suffix experts may be zero.
     protected_positions: int | None = None
     suffix_experts: int | None = None
-    # Decode only, with the fixed resident substitution band.
+    # Decode only, with a configurable resident substitution band.
     resident_substitution: bool = False
+    substitution_band: float = Field(default=0.04, gt=0.0, le=1.0, strict=True)
+    cache_stats_log_interval: int = Field(default=0, ge=0)
+    decode_copy_overlap_enabled: bool = False
     enable_eager_split: bool = Field(default=False, strict=True)
     balance_transfers: bool = False
     log_transfer_wait: bool = False
@@ -861,6 +864,7 @@ class AscendConfig:
 
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
+    dspark_draft_basis: str | None = None
     shared_engram: SharedEngramConfig | EngramOffloadConfig | None = None
     multistream_dsv4_dsa_overlap: bool = True
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
