@@ -470,7 +470,8 @@ def test_tp_odd_descriptor_masks_graph_and_tp_padding(
     manager.eager_coordinator.update_graph.assert_called_once_with(binding, 4)
 
 
-def test_graph_decode_copy_overlap_orders_copy_and_compute(expert_factory, manager_factory, native_runtime):
+@pytest.mark.parametrize("mode", ["graph", "eager"])
+def test_graph_and_eager_decode_copy_stream_selection(expert_factory, manager_factory, native_runtime, mode):
     layer, _ = expert_factory()
     manager = manager_factory(layer)
     binding = layer._expert_offload_binding
@@ -481,21 +482,23 @@ def test_graph_decode_copy_overlap_orders_copy_and_compute(expert_factory, manag
     copy = Mock(npu_stream=987)
     manager.decode_copy_stream = copy
     manager.graph_load_stream = Mock(npu_stream=654)
-    manager.graph_streams = {compute}
     events = []
     compute.wait_stream = Mock(side_effect=lambda other: events.append(("compute_wait", other)))
     copy.wait_stream = Mock(side_effect=lambda other: events.append(("copy_wait", other)))
-    native_runtime.calls.clear()
 
-    binding.prepare_graph(torch.tensor([[4, 5]]), torch.ones(1, 2))
-
-    assert events[0] == ("copy_wait", compute)
-    assert events[-1] == ("compute_wait", copy)
-    assert "sync" not in native_runtime.calls
+    expected = [] if mode == "graph" else [("copy_wait", compute), ("compute_wait", copy)]
+    if mode == "graph":
+        manager.graph_streams = {compute}
+        binding.prepare_graph(torch.tensor([[4, 5]]), torch.ones(1, 2))
+    else:
+        manager.graph_streams = set()
+        binding.load_resident((4, 5), ((4, 0), (5, 1)))
+    assert events == expected
     assert binding.slot_to_expert == (4, 5)
 
 
-def test_w2a8_graph_decode_copy_overlap_uses_independent_stream(monkeypatch, native_runtime):
+@pytest.mark.parametrize("mode", ["graph", "eager"])
+def test_w2a8_graph_and_eager_decode_copy_stream_selection(monkeypatch, native_runtime, mode):
     from tests.ut.distributed.expert_transfer.test_w2a8_expert_offload import make_binding
 
     layer, binding = make_binding(monkeypatch)
@@ -507,12 +510,12 @@ def test_w2a8_graph_decode_copy_overlap_uses_independent_stream(monkeypatch, nat
     compute = native_runtime.stream
     copy = Mock(npu_stream=987)
     manager.decode_copy_stream = copy
-    manager.graph_streams = {compute}
     events = []
     compute.wait_stream = Mock(side_effect=lambda other: events.append(("compute_wait", other)))
     copy.wait_stream = Mock(side_effect=lambda other: events.append(("copy_wait", other)))
 
+    expected = [] if mode == "graph" else [("copy_wait", compute), ("compute_wait", copy)]
+    manager.graph_streams = {compute} if mode == "graph" else set()
     binding.load_resident((2, 1), ((2, 0), (1, 1)))
-
-    assert events == [("copy_wait", compute), ("compute_wait", copy)]
+    assert events == expected
     assert binding.slot_to_expert == (2, 1)

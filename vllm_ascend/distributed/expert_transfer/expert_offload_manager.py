@@ -735,6 +735,7 @@ class LayerOffloadBinding:
             if getattr(manager, "decode_copy_overlap_enabled", False)
             and self.owner_layout.ep_size == 1
             and expert_loads
+            and not manager.graph_streams
             else None
         )
         self.materialize_resident(slot_to_expert, expert_loads, stream=copy_stream)

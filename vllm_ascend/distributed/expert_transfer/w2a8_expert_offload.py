@@ -454,7 +454,11 @@ class W2A8LayerOffloadBinding(LayerOffloadBinding):
     def load_resident(self, slot_to_expert, expert_loads) -> None:
         self._last_h2d_bytes = 0
         manager = cast(ExpertOffloadManager, self.manager)
-        copy_stream = manager.decode_copy_stream if self.decode_copy_overlap and expert_loads else None
+        copy_stream = (
+            manager.decode_copy_stream
+            if self.decode_copy_overlap and expert_loads and not manager.graph_streams
+            else None
+        )
         if copy_stream is not None:
             copy_stream.wait_stream(torch.npu.current_stream(self.device))
         context = torch.npu.stream(copy_stream) if copy_stream is not None and expert_loads else nullcontext()
