@@ -429,17 +429,24 @@ class _GroupedFullFFNOps:
 class W2A8ExpertWeights:
     """Execute one grouped FFN over the local experts in dispatch order."""
 
-    def __init__(self, layer: torch.nn.Module, layer_spec: W2A8LayerSpec, *, _test_ops=None):
+    def __init__(
+        self, layer: torch.nn.Module, layer_spec: W2A8LayerSpec, *, physical_slots: bool = False, _test_ops=None
+    ):
         self.specs = layer_spec.specs
-        self.num_experts = layer.moe_config.num_local_experts
         self.full_ffn_bank = layer.w2a8_full_ffn_bank
         resident_ids = self.full_ffn_bank["expert_ids"]
-        if resident_ids != tuple(layer_spec.expert_ids):
-            raise ValueError("Full FFN resident expert order does not match the loaded layer.")
-        if not 1 <= self.num_experts <= MAX_EXPERTS:
-            raise ValueError(f"W2A8 requires 1..{MAX_EXPERTS} local experts.")
-        if any(type(e) is not int for e in resident_ids) or resident_ids != tuple(range(self.num_experts)):
-            raise ValueError("Full FFN requires every local expert in contiguous logical order.")
+        if any(type(expert) is not int or expert not in layer_spec.expert_ids for expert in resident_ids):
+            raise ValueError("W2A8 resident experts must be integers from the layer inventory")
+        if physical_slots:
+            self.num_experts = len(resident_ids)
+            if not 1 <= self.num_experts <= MAX_EXPERTS or len(set(resident_ids)) != self.num_experts:
+                raise ValueError("W2A8 physical slots require unique resident experts")
+        else:
+            self.num_experts = layer.moe_config.num_local_experts
+            if not 1 <= self.num_experts <= MAX_EXPERTS:
+                raise ValueError(f"W2A8 requires 1..{MAX_EXPERTS} local experts.")
+            if resident_ids != tuple(layer_spec.expert_ids) or resident_ids != tuple(range(self.num_experts)):
+                raise ValueError("Full FFN requires every local expert in contiguous logical order.")
         self.device = layer.w2a8_anchor.device
         self.ops = _test_ops if _test_ops is not None else _GroupedFullFFNOps(self.device)
 

@@ -25,6 +25,7 @@ All UTs run on CPU: mock ``torch_npu``/``torch.npu`` are installed when no
 NPU is available. 310P-specific tests live in ``tests/ut/_310p/`` but also
 run on CPU via mocks.
 """
+from importlib.util import find_spec
 
 import importlib.util
 import subprocess
@@ -327,3 +328,16 @@ def _mock_ascend_store_deps(request):
         patch(f"{_pfx}.metadata.AttentionComputeStartGate", type("AttentionComputeStartGate", (), {})),
     ):
         yield
+
+
+# PR25518-only graph and UVA tests are collected only when that runtime exists.
+try:
+    _has_pr25518_graph_api = find_spec("vllm.v1.worker.gpu.cudagraph_utils") is not None
+except ModuleNotFoundError:
+    _has_pr25518_graph_api = False
+if not _has_pr25518_graph_api:
+    collect_ignore = [
+        "distributed/expert_transfer",
+        "patch/worker/test_patch_uva_zeros.py",
+        "patch/worker/test_patch_uva_prefix.py",
+    ]

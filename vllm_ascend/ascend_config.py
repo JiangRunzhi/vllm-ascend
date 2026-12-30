@@ -606,6 +606,7 @@ class AscendConfig:
 
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
+    dspark_draft_basis: str | None = None
     multistream_dsv4_dsa_overlap: bool = True
     enable_prefill_mc2: bool = False
     multistream_overlap_shared_expert: bool = False
@@ -1965,6 +1966,8 @@ class ExpertOffloadConfig:
 
     _defaults = {
         "expert_offload": False,
+        "enabled": False,
+        "decode_copy_overlap_enabled": False,
         "num_device_experts": 32,
         "num_device_layers": 2,
         "expert_map_path": None,
@@ -2380,6 +2383,14 @@ def _is_ascend_config_initialized(config: AscendConfig | None) -> bool:
 
 def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     additional_config = vllm_config.additional_config if vllm_config.additional_config is not None else {}
+    if "dspark_expert_pool" in additional_config or (
+        isinstance(additional_config.get("expert_offload_config"), dict)
+        and "dspark_expert_pool" in additional_config["expert_offload_config"]
+    ):
+        raise ValueError(
+            "expert_offload_config.protected_positions and expert_offload_config.suffix_experts "
+            "must be set together; the legacy dspark_expert_pool key is unsupported"
+        )
     # Upstream EngineArgs injects --gdn-prefill-backend / --kda-prefill-backend
     # into additional_config. The generic GDN/KDA model layers consume them
     # (qwen_gdn_linear_attn / kimi_gdn_linear_attn), but on non-CUDA platforms

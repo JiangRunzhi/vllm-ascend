@@ -39,6 +39,11 @@ from vllm.model_executor.models.qwen3_dspark import DSparkConfidenceHead, DSpark
 from vllm.model_executor.models.utils import PPMissingLayer, maybe_prefix, process_eagle_weight
 
 from vllm_ascend.models.common.ops.sequence_parallel import sp_padding_mask, sp_shard
+from vllm_ascend.models.deepseek_v4.draft_basis import (
+    compute_draft_basis_inverse,
+    load_draft_basis_inverse,
+    recover_draft_auxiliary_states,
+)
 from vllm_ascend.models.deepseek_v4.model import (
     DeepseekV2MixtureOfExperts,
     DeepseekV4DecoderLayer,
@@ -168,10 +173,43 @@ class DeepseekV4DSparkModel(nn.Module):
         self.norm_eps = config.rms_norm_eps
         self.hc_eps = config.hc_eps
 
+        basis_spec = (getattr(vllm_config, "additional_config", None) or {}).get("dspark_draft_basis")
+        logger.info("DSpark basis spec: %r", basis_spec)
+        inverse = None
+        if basis_spec == "auto":
+            spec_cfg = vllm_config.speculative_config
+            target_model_config = getattr(spec_cfg, "target_model_config", None) if spec_cfg is not None else None
+            target_root = (
+                (target_model_config.model if target_model_config is not None else None)
+                or vllm_config.model_config.model
+            )
+            draft_model_config = spec_cfg.draft_model_config if spec_cfg is not None else None
+            draft_root = (
+                getattr(spec_cfg, "model", None)
+                or (draft_model_config.model if draft_model_config is not None else target_root)
+            )
+            logger.info("DSpark basis fit: target=%s draft=%s", target_root, draft_root)
+            inverse = compute_draft_basis_inverse(
+                target_root,
+                draft_root,
+                config.hidden_size,
+                device=self.embed_tokens.weight.device,
+                dtype=self.embed_tokens.weight.dtype,
+            )
+        elif basis_spec is not None:
+            inverse = load_draft_basis_inverse(
+                basis_spec,
+                config.hidden_size,
+                device=self.embed_tokens.weight.device,
+                dtype=self.embed_tokens.weight.dtype,
+            )
+        self.register_buffer("target_basis_inverse", inverse, persistent=False)
+
     def get_draft_kv_cache_layer_names(self) -> list[str]:
         return [layer.self_attn.dsa_attn.swa_cache_layer.prefix for layer in self.layers.values()]
 
     def combine_hidden_states(self, aux_hidden_states: torch.Tensor) -> torch.Tensor:
+        aux_hidden_states = recover_draft_auxiliary_states(aux_hidden_states, self.target_basis_inverse)
         return self.main_norm(self.main_proj(aux_hidden_states))
 
     def _project_shared_kv(

@@ -238,6 +238,24 @@ class TestW2A8Runtime(unittest.TestCase):
             self.assertEqual(view.data_ptr(), scales.data_ptr())
         self.assertEqual(runtime.return_value.call_count, 2)
 
+    def test_physical_slots_allow_noncontiguous_unique_experts(self):
+        spec = w2a8.build_w2a8_layer_spec(_description(*PAIRS), 0, _config(3).model_config.hf_config)
+        fields = {f"{p}_{k}": object() for p in ("gate", "down") for k in ("weight", "row_scale", "table")}
+        bank = dict(
+            fields=fields,
+            gate_w4=object(),
+            down_w4=object(),
+            activation_type="swiglu_clamped",
+            expert_ids=(2, 0),
+            swiglu_limit=10.0,
+        )
+        layer = NS(moe_config=NS(num_local_experts=3), w2a8_anchor=torch.empty(0), w2a8_full_ffn_bank=bank)
+        weights = w2a8.W2A8ExpertWeights(layer, spec, physical_slots=True, _test_ops=Mock())
+        self.assertEqual(weights.num_experts, 2)
+        self.assertRaises(ValueError, w2a8.W2A8ExpertWeights, layer, spec, _test_ops=Mock())
+        bank["expert_ids"] = (0, 0)
+        self.assertRaises(ValueError, w2a8.W2A8ExpertWeights, layer, spec, physical_slots=True, _test_ops=Mock())
+
     def test_lazy_import(self):
         spec = w2a8.__spec__
         assert spec is not None and spec.loader is not None

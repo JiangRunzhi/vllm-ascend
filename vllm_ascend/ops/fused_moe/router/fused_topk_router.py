@@ -118,6 +118,7 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
         self.tid2eid = tid2eid
         self.bias_vl = bias_vl
         self.image_sentinel_lo = image_sentinel_lo
+        self._expert_pool_binding = None
 
     def is_fused_supported(
         self,
@@ -138,6 +139,28 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
         return True
 
     def _compute_routing(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        indices_type: torch.dtype | None,
+        *,
+        input_ids: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        binding = self._expert_pool_binding
+        pool = binding.dspark_expert_pool if binding is not None else None
+        if pool is not None and pool.active and (not _EXTRA_CTX.in_profile_run) and (not _EXTRA_CTX.is_draft_model):
+            routed = pool.route(self, router_logits)
+            if not pool.has_native_rows:
+                return routed
+            native = self._compute_native_routing(hidden_states, router_logits, indices_type, input_ids=input_ids)
+            return pool.merge_native(routed, native)
+        routed = self._compute_native_routing(hidden_states, router_logits, indices_type, input_ids=input_ids)
+        substitute = getattr(binding, "substitute_routing", None) if binding is not None else None
+        if substitute is not None:
+            return substitute(router_logits, routed)
+        return routed
+
+    def _compute_native_routing(
         self,
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor,

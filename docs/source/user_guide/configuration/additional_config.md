@@ -345,6 +345,11 @@ An example of additional configuration is as follows:
 }
 ```
 
+### DSpark与新版专家卸载兼容项
+
+- `dspark_draft_basis`: `None`、`"auto"`或绝对safetensors路径。`"auto"`根据target与独立draft checkpoint的token embedding拟合并校验正交基，DSpark在`main_proj`前恢复target auxiliary hidden states的基座。独立W4 draft仍按自己的量化配置加载。
+- 新版`vllm_ascend/distributed/expert_transfer`使用`expert_offload_config.enabled`和`decode_copy_overlap_enabled`。0928旧`vllm_ascend/expert_offload`路径继续使用`expert_offload`；两套manager不共用运行时或同时启用。
+
 ### KV pipeline parallelism (KVPP)
 
 Set `enable_kvpp: true` in `--additional-config` to distribute persistent MLA
