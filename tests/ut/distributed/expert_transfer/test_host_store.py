@@ -21,9 +21,15 @@ def test_native_storage_chunking_transfer_and_full_pool(expert_factory, manager_
     store = binding.host_store
     expected = {name: tensor.clone() for name, tensor in manager.full_pool.tensors.items()}
     raw = store.tensors["w13_weight"]
+    store.pin_memory = True
     store.convert_to_native_layout(binding.adapter, "cpu")
     assert not store.tensors
-    assert [shape[0] for shape in native_runtime.allocations] == [32, 32, 7] * len(binding.adapter.output_names)
+    expected_allocations = [
+        rows * store.prepared[name].expert_bytes
+        for name in binding.adapter.output_names
+        for rows in (32, 32, 7)
+    ]
+    assert native_runtime.native_allocations == expected_allocations
     assert all(prepared.num_experts == 71 for prepared in store.prepared.values())
     raw.zero_()
     for expert_ids in ((0, 1), (31, 32), (64, 70)):
@@ -49,6 +55,34 @@ def test_native_storage_chunking_transfer_and_full_pool(expert_factory, manager_
         for name, tensor in actual.items():
             torch.testing.assert_close(tensor.float(), expected[name].float())
             assert tensor.data_ptr() == addresses[name]
+
+
+def test_native_pinned_store_retains_and_frees_allocations(native_runtime, monkeypatch):
+    source = torch.arange(12, dtype=torch.float32).reshape(1, 2, 6)
+    layer = SimpleNamespace(local_num_experts=1, weight=source)
+    store = HostExpertStore(layer, ("weight",))
+    monkeypatch.setattr(
+        torch.Tensor,
+        "pin_memory",
+        lambda *_: (_ for _ in ()).throw(AssertionError("raw checkpoint must not use a second pinned copy")),
+    )
+    store.copy_from_layer(layer, pin_memory=True)
+    adapter = SimpleNamespace(load_experts=lambda *_: {"weight": source})
+
+    store.convert_to_native_layout(adapter, "cpu")
+
+    expected_bytes = source.numel() * source.element_size()
+    assert native_runtime.native_allocations == [expected_bytes]
+    assert len(store.mappings) == 1
+    assert store.pinned_chunks[0].data_ptr() == store.prepared["weight"].data.data_ptr()
+    torch.testing.assert_close(store.prepared["weight"].data.reshape(-1).view(torch.float32), source.reshape(-1))
+    mapping = store.mappings[0]
+    pointer = mapping._ptr
+    store.close()
+    assert not store.prepared and mapping._ptr is None
+    assert native_runtime.native_freed == [pointer]
+    store.close()
+    assert native_runtime.native_freed == [pointer]
 
 
 def test_nz_transfer_counts_physical_padding_and_slot_offset(native_runtime):

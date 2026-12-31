@@ -5,6 +5,7 @@ import ctypes
 import math
 import os
 from collections.abc import Sequence
+from contextlib import nullcontext, suppress
 from dataclasses import replace
 from functools import partial
 from itertools import chain, takewhile
@@ -22,6 +23,7 @@ from .expert_offload_config import ExpertOffloadTopology, validate_expert_offloa
 from .expert_offload_utils import (
     ExpertMapBuffer,
     ExpertWeightView,
+    NativePinnedHostBuffer,
     PreparedExpertTensor,
     forward_scope,
     get_shared_preparation,
@@ -96,16 +98,31 @@ class HostExpertStore:
         self.tensors: dict[str, torch.Tensor] = {}
         self.prepared: dict[str, PreparedExpertTensor] = {}
         self.prototypes: dict[str, torch.Tensor] = {}
+        self.pin_memory = True
+        self.mappings = []
+        self.pinned_chunks = []
 
     def copy_from_layer(self, layer, *, pin_memory: bool = True) -> None:
+        self.pin_memory = pin_memory
         tensors = {}
         for name in self.names:
             tensor = getattr(layer, name).detach()
             if tensor.device.type != "cpu" or tensor.ndim < 1 or tensor.shape[0] != self.num_experts:
                 raise ValueError(f"checkpoint field {name} must contain exactly this rank's canonical CPU shard")
-            # Own the CPU bytes independently of the checkpoint mmap.
-            tensors[name] = tensor.pin_memory() if pin_memory else tensor.clone()
+            tensors[name] = tensor.clone()
         self.tensors = tensors
+
+    def close(self) -> None:
+        self.pinned_chunks.clear()
+        self.prepared.clear()
+        mappings = self.mappings
+        self.mappings = []
+        for mapping in mappings:
+            mapping.close()
+
+    def __del__(self, _suppress=suppress):
+        with _suppress(Exception):
+            self.close()
 
     def source(self, expert_id: int, name: str) -> ExpertByteSpan:
         """Resolve a global logical expert to an exact owner-local native span."""
@@ -171,13 +188,17 @@ class HostExpertStore:
                     # The host allocator rounds large pinned allocations up to a
                     # power of two. Splitting 288 experts into 32-expert chunks
                     # avoids reserving space for 512 experts in every GLM layer.
+                    def allocate_chunk(rows, expert_bytes=expert_bytes):
+                        if not self.pin_memory:
+                            return torch.empty((rows, expert_bytes), dtype=torch.uint8, device="cpu")
+                        allocation = NativePinnedHostBuffer(rows * expert_bytes)
+                        self.mappings.append(allocation)
+                        chunk = allocation.tensor.reshape(rows, expert_bytes)
+                        self.pinned_chunks.append(chunk)
+                        return chunk
+
                     host_chunks = tuple(
-                        torch.empty(
-                            (min(EXPERTS_PER_HOST_CHUNK, self.num_experts - start), expert_bytes),
-                            dtype=torch.uint8,
-                            device="cpu",
-                            pin_memory=True,
-                        )
+                        allocate_chunk(min(EXPERTS_PER_HOST_CHUNK, self.num_experts - start))
                         for start in range(0, self.num_experts, EXPERTS_PER_HOST_CHUNK)
                     )
                     prepared[name] = PreparedExpertTensor(
@@ -471,6 +492,14 @@ class LayerOffloadBinding:
                 # needs no extra expert loads and still maps to valid slots.
                 topk_ids = torch.where(padding, topk_ids[:1], topk_ids)
                 topk_weights = topk_weights.masked_fill(padding, 0)
+            if manager.full_pool.decode_prefetch:
+                full_weights, _ = manager.full_pool.load_layer(self)
+                return (
+                    ExpertWeightView(layer, full_weights),
+                    topk_ids,
+                    topk_weights,
+                    manager.get_comm(self, layer.moe_config, self.num_experts),
+                )
             return (
                 ExpertWeightView(layer, self.resident),
                 self.prepare_graph(topk_ids, topk_weights, router_logits=router_logits),
@@ -859,6 +888,7 @@ class LayerOffloadBinding:
                     selected_expert_ids = set(real_routes.reshape(-1).tolist())
             slot_to_expert, expert_loads = self.plan_expert_loads(selected_expert_ids)
             previous_residents = self.slot_to_expert
+            self._last_h2d_bytes = 0
             if expert_loads or substitution is None:
                 # Report threads have their own current device/stream state.
                 torch.npu.set_device(self.device)
@@ -919,10 +949,13 @@ class FullExpertPool:
         self.owners: list[LayerOffloadBinding | None] = []
         self.bindings: list[LayerOffloadBinding] = []
         self.load_stream = None
+        self.copy_ready = None
         self.compute_stream = None
         self.inflight = False
         self.has_prefill = True
+        self.decode_prefetch = False
         self.graph_residency_pending = False
+        self.replay_h2d_bytes = None
 
     def allocate(self, bindings) -> None:
         self.bindings = list(bindings)
@@ -944,6 +977,7 @@ class FullExpertPool:
         self.tensors = self.buffers[0]
         if first_binding.device.type == "npu":
             self.load_stream = torch.npu.Stream(device=first_binding.device)
+            self.copy_ready = torch.npu.Event()
         self.owners = [None] * len(self.buffers)
 
     @staticmethod
@@ -967,10 +1001,10 @@ class FullExpertPool:
         )
 
     def set_batch_phase(self, has_prefill):
-        if not has_prefill:
+        if not has_prefill and not self.decode_prefetch:
             # Decode can replace resident bytes that a look-ahead copy still reads.
             self.drain()
-        self.has_prefill = has_prefill
+        self.has_prefill = has_prefill or self.decode_prefetch
 
     def drain(self):
         if self.inflight:
@@ -989,12 +1023,32 @@ class FullExpertPool:
             if self.compute_stream is not None and self.compute_stream != compute:
                 compute.wait_stream(self.compute_stream)
             if self.inflight:
-                compute.wait_stream(self.load_stream)
+                if self.decode_prefetch:
+                    self.copy_ready.wait(compute)
+                else:
+                    compute.wait_stream(self.load_stream)
             self.compute_stream = compute
 
         index = self.bindings.index(binding)
         slot = index % len(self.buffers)
-        host_loads = self._load(binding, slot)
+        previous_owner = self.owners[slot]
+        capturing = getattr(torch.npu, "is_current_stream_capturing", lambda: False)()
+        load_stream = self.load_stream if self.decode_prefetch and capturing and previous_owner is not binding else None
+        if load_stream is not None:
+            self.load_stream.wait_stream(self.compute_stream)
+            self.inflight = True
+        with torch.npu.stream(load_stream) if load_stream is not None else nullcontext():
+            host_loads = self._load(binding, slot, stream=load_stream)
+        if load_stream is not None:
+            self.copy_ready.record(load_stream)
+            self.copy_ready.wait(self.compute_stream)
+        if self.decode_prefetch and previous_owner is not self.owners[slot]:
+            logger.info(
+                "[EXPERT-OFFLOAD-FULL-POOL] layer=%s owner=%s host_loads=%d",
+                binding.layer_name,
+                self.owners[slot].layer_name if self.owners[slot] is not None else None,
+                host_loads,
+            )
         following = index + 1
         if self.load_stream is not None and self.has_prefill and following < len(self.bindings):
             # Snapshot past computation before the caller submits this layer's
@@ -1002,7 +1056,9 @@ class FullExpertPool:
             if self.owners[1 - slot] is not self.bindings[following]:
                 self.load_stream.wait_stream(self.compute_stream)
                 self.inflight = True
-                self._load(self.bindings[following], 1 - slot, stream=self.load_stream)
+                with torch.npu.stream(self.load_stream):
+                    self._load(self.bindings[following], 1 - slot, stream=self.load_stream)
+                self.copy_ready.record(self.load_stream)
         return self.buffers[slot], host_loads
 
     def _load(self, binding, slot, *, stream=None) -> int:
@@ -1057,6 +1113,8 @@ class ExpertOffloadManager:
         self.tp_size = 1
         self.tp_verify_width: int | None = None
         self.capturing_decode = False
+        self.full_pool_replay_count = 0
+        self.full_pool_replay_h2d_bytes = 0
 
     @property
     def has_prefill(self):
@@ -1167,6 +1225,10 @@ class ExpertOffloadManager:
             self.eager_coordinator.close()
             self.eager_coordinator = None
         self.unsubscribe_graph_streams()
+        for binding in self.bindings.values():
+            host_store = getattr(binding, "host_store", None)
+            if host_store is not None:
+                host_store.close()
         self.dspark_expert_pool = None
 
     def capture_stream(self, _desc):
@@ -1250,24 +1312,51 @@ class ExpertOffloadManager:
         if self.tp_size > 1:
             # Upstream needs_capture checks the number of keys, not the lists.
             graph_manager._capture_descs = {k: v for k, v in graph_manager._capture_descs.items() if v}
-        if needs_capture():
+        capture_needed = needs_capture()
+        if capture_needed:
+            if self.full_pool.decode_prefetch:
+                self.full_pool.drain()
             self.device = graph_manager.device
             if self.decode_copy_overlap_enabled and self.decode_copy_stream is None:
                 self.decode_copy_stream = torch.npu.Stream(device=graph_manager.device)
             self.graph_load_stream = torch.npu.Stream(device=graph_manager.device)
             graph_manager._capture_stream = self.capture_stream
+            warmup_capture = getattr(graph_manager, "_warmup_for_capture", None)
+            if warmup_capture is not None:
+                graph_manager._warmup_for_capture = partial(self.warmup_capture, warmup_capture)
             graph_manager.capture = partial(self.capture, graph_manager.capture)
             graph_manager.run_fullgraph = partial(self.run_fullgraph, graph_manager.run_fullgraph)
+
+    def warmup_capture(self, warmup_fn, *args, **kwargs):
+        if not self.full_pool.decode_prefetch:
+            return warmup_fn(*args, **kwargs)
+        self.full_pool.drain()
+        try:
+            return warmup_fn(*args, **kwargs)
+        finally:
+            self.full_pool.drain()
 
     def run_fullgraph(self, replay_fn, *args, **kwargs):
         # A prompt tail can replay a decode graph even when has_prefill is True.
         self.full_pool.drain()
-        self.full_pool.graph_residency_pending = True
+        self.full_pool.graph_residency_pending = not self.full_pool.decode_prefetch
+        if self.full_pool.decode_prefetch:
+            self.full_pool_replay_count += 1
+            replay_h2d_bytes = self.full_pool.replay_h2d_bytes
+            if replay_h2d_bytes is not None:
+                self.full_pool_replay_h2d_bytes += replay_h2d_bytes
+            if self.full_pool_replay_count == 1 or self.full_pool_replay_count % 1000 == 0:
+                logger.info(
+                    "[EXPERT-OFFLOAD-FULL-POOL-REPLAY] replay_count=%d per_replay_h2d_bytes=%s total_h2d_bytes=%d",
+                    self.full_pool_replay_count,
+                    replay_h2d_bytes,
+                    self.full_pool_replay_h2d_bytes,
+                )
         return replay_fn(*args, **kwargs)
 
     def capture(self, capture_fn, *args, **kwargs):
         self.prepare_cache_observation(0, has_prefill=False)
-        self.full_pool.graph_residency_pending = True
+        self.full_pool.graph_residency_pending = not self.full_pool.decode_prefetch
         if self.tp_size == 1:
             return capture_fn(*args, **kwargs)
         # Upstream warms up and captures with runtime mode NONE. Both need
@@ -1382,6 +1471,14 @@ def initialize_expert_offload(runner: NPUModelRunner) -> None:
     )
     memory_allocated_before = torch.npu.memory_allocated(runner.device)
     expert_offload_manager.initialize(runner.model)
+    expert_offload_manager.full_pool.decode_prefetch = getattr(
+        runner.ascend_config.expert_offload_config, "full_pool_decode_prefetch_enabled", False
+    )
+    logger.info(
+        "EXPERT_OFFLOAD_FULL_POOL_CONFIG enabled=%s pool_type=%s",
+        expert_offload_manager.full_pool.decode_prefetch,
+        type(expert_offload_manager.full_pool).__name__,
+    )
     if expert_offload_manager.tp_size > 1:
         # Global TP validation permits only fixed-width DSpark. Only the
         # target verifies the anchor plus K drafts. Draft experts stay native.

@@ -669,6 +669,7 @@ class ExpertOffloadConfig:
     substitution_band: float = Field(default=0.04, gt=0.0, le=1.0, strict=True)
     cache_stats_log_interval: int = Field(default=0, ge=0)
     decode_copy_overlap_enabled: bool = False
+    full_pool_decode_prefetch_enabled: bool = False
     enable_eager_split: bool = Field(default=False, strict=True)
     balance_transfers: bool = False
     log_transfer_wait: bool = False
@@ -685,6 +686,12 @@ class ExpertOffloadConfig:
             raise ValueError("expert_offload_config.enable_eager_split requires enabled local offload")
         if self.resident_substitution and not self.enabled:
             raise ValueError("expert_offload_config.resident_substitution requires expert_offload_config.enabled")
+        if self.full_pool_decode_prefetch_enabled and not self.enabled:
+            raise ValueError("expert_offload_config.full_pool_decode_prefetch_enabled requires expert offload")
+        if self.full_pool_decode_prefetch_enabled and self.host_storage.mode != "local":
+            raise ValueError("expert_offload_config.full_pool_decode_prefetch_enabled requires local Host storage")
+        if self.full_pool_decode_prefetch_enabled and self.resident_substitution:
+            raise ValueError("expert_offload_config.full_pool_decode_prefetch_enabled requires exact routing")
         if self.resident_substitution and self.host_storage.mode != "local":
             raise ValueError("expert_offload_config.resident_substitution requires single-worker local Host storage")
         if self.host_storage.direct_shared_prepare and self.host_storage.mode != "global_sharded":
@@ -1009,7 +1016,6 @@ class AscendConfig:
     def _validate_engram_ssd_cross_config(self, vc, engram_config) -> list[str]:
         """Collect unsupported SSD deployment settings before starting workers."""
         from vllm_ascend.model_loader.engram_ssd_budget import shared_bank_rows
-
         from vllm_ascend.model_loader.engram_ssd_prepare import validate_deployment
 
         pc = vc.parallel_config

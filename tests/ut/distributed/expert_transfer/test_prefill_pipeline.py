@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
+from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -68,6 +70,7 @@ def make_pool(monkeypatch, layers=4):
     pool.tensors = pool.buffers[0]
     pool.owners = [None] * len(pool.buffers)
     pool.load_stream = load
+    pool.copy_ready = SimpleNamespace(record=Mock(), wait=Mock(side_effect=lambda stream: stream.wait_stream(load)))
 
     def copy(adapter, store, destination, loads, device, *, stream=None, **kwargs):
         synchronize = stream is None
@@ -91,6 +94,8 @@ def make_pool(monkeypatch, layers=4):
             current_stream=lambda _: state.compute,
             synchronize=synchronize,
             Stream=lambda **kwargs: load,
+            stream=lambda _: nullcontext(),
+            Event=Mock(),
         ),
         raising=False,
     )
@@ -214,6 +219,84 @@ def test_graph_decode_returns_to_prefetch_with_one_fence(monkeypatch):
         state.compute.synchronize()
     assert calls.count(("graph", "sync")) == 2
     assert sum(call[:2] == ("load", "copy") for call in calls) == 6
+
+
+def test_full_pool_decode_prefetch_keeps_next_layer_pipeline(monkeypatch):
+    manager, pool, bindings, state, load, calls = make_pool(monkeypatch)
+    pool.decode_prefetch = True
+    manager.has_prefill = False
+    assert pool.has_prefill
+
+    for binding in bindings:
+        submit_compute(pool, binding, state)
+    load.synchronize()
+    state.compute.synchronize()
+
+    assert pool.owners == [bindings[2], bindings[3]]
+    assert sum(call[:2] == ("load", "copy") for call in calls) == 3
+    assert sum(call[1] == "copy" for call in calls) == 4
+
+
+def test_full_pool_decode_capture_uses_load_stream_without_device_sync(monkeypatch):
+    manager, pool, bindings, state, load, calls = make_pool(monkeypatch)
+    pool.decode_prefetch = True
+    manager.graph_streams.add(object())
+    monkeypatch.setattr(mod.torch.npu, "is_current_stream_capturing", lambda: True, raising=False)
+
+    pool.load_layer(bindings[0])
+
+    assert ("graph", "sync") not in calls
+    assert ("load", "wait", "compute") in calls
+    assert pool.copy_ready.record.call_count == 2
+    pool.copy_ready.wait.assert_called_once_with(state.compute)
+    assert pool.inflight
+    pool.inflight = True
+    graph = SimpleNamespace(
+        device=bindings[0].device,
+        _capture_descs={},
+        _candidates={},
+        capture=Mock(),
+        run_fullgraph=Mock(),
+    )
+    manager.prepare_graph_capture(graph, lambda: True)
+    assert not pool.inflight
+    manager.run_fullgraph(lambda: None)
+    assert not pool.graph_residency_pending
+    pool.replay_h2d_bytes = 123
+    manager.run_fullgraph(lambda: None)
+    manager.run_fullgraph(lambda: None)
+    assert manager.full_pool_replay_count == 3
+    assert manager.full_pool_replay_h2d_bytes == 246
+
+
+def test_full_pool_decode_capture_drains_around_each_warmup(monkeypatch):
+    manager, pool, bindings, _, load, calls = make_pool(monkeypatch)
+    pool.decode_prefetch = True
+
+    def upstream_warmup(forward_fn):
+        forward_fn()
+
+    graph = SimpleNamespace(
+        device=bindings[0].device,
+        _capture_descs={},
+        _candidates={},
+        _warmup_for_capture=upstream_warmup,
+        capture=Mock(),
+        run_fullgraph=Mock(),
+    )
+    manager.prepare_graph_capture(graph, lambda: True)
+    pool.inflight = True
+    load.submit()
+
+    def warmup():
+        assert not pool.inflight
+        pool.inflight = True
+        load.submit()
+
+    graph._warmup_for_capture(warmup)
+
+    assert not pool.inflight
+    assert calls.count(("load", "sync")) == 2
 
 
 def test_failed_graph_fence_retries_before_reusing_cached_weights(monkeypatch):

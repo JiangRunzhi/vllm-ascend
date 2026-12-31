@@ -286,6 +286,31 @@ def test_substitution_executes_resident_id_and_observes_ground_truth(monkeypatch
     assert binding.slot_to_expert == (2, 1)
 
 
+def test_graph_substitution_without_loads_does_not_reuse_previous_h2d(monkeypatch):
+    from unittest.mock import Mock
+
+    layer, binding = make_binding(monkeypatch, substitution=True)
+    binding.initialize_storage(layer)
+    manager = ExpertOffloadManager()
+    manager.initialize(torch.nn.ModuleList((layer,)))
+    manager.prepare_cache_observation(1, has_prefill=False)
+    binding.topk_ids_cpu[0] = 2
+    binding.observe_lrc = Mock(return_value={2})
+    binding.plan_expert_loads = Mock(return_value=(binding.slot_to_expert, ()))
+    binding.load_resident = Mock()
+    binding.resident_substitution = SimpleNamespace(
+        plan_staged=Mock(return_value=None),
+        stage_slot_ids=Mock(),
+    )
+    binding._last_h2d_bytes = 999
+
+    binding.update_graph(1)
+
+    binding.load_resident.assert_not_called()
+    assert binding.cache_loads == 0
+    assert binding.cache_h2d_bytes == 0
+
+
 def test_initial_slots_follow_layer_precision_population():
     spec = W2A8LayerSpec(
         0,
@@ -369,6 +394,48 @@ def test_initial_slots_reserve_each_precision_pair_for_graph():
     assert sum(precision_pairs[expert] == large for expert in selected) == 36
     assert binding.supports_graph_shape(6)
     assert not binding.supports_graph_shape(7)
+
+
+def test_full_pool_prefetch_config_applies_after_w2a8_pool_selection(monkeypatch):
+    from vllm_ascend.distributed.expert_transfer.expert_offload_manager import initialize_expert_offload
+
+    layer, binding = make_binding(monkeypatch)
+    binding.initialize_storage(layer)
+    runner = SimpleNamespace(
+        model=torch.nn.ModuleList((layer,)),
+        ascend_config=SimpleNamespace(
+            expert_offload_config=ExpertOffloadConfig(
+                enabled=True,
+                num_device_experts=2,
+                full_pool_decode_prefetch_enabled=True,
+            )
+        ),
+        device=torch.device("cpu"),
+        model_memory_usage=0,
+    )
+    monkeypatch.setattr(torch.npu, "memory_allocated", lambda _: 0, raising=False)
+
+    initialize_expert_offload(runner)
+
+    pool = runner.model._expert_offload_manager.full_pool
+    assert isinstance(pool, W2A8FullExpertPool)
+    assert pool.decode_prefetch is True
+
+
+def test_full_pool_allocate_creates_copy_ready_for_npu(monkeypatch, native_runtime):
+    layer, binding = make_binding(monkeypatch)
+    binding.initialize_storage(layer)
+    binding.device = SimpleNamespace(type="npu")
+    pool = W2A8FullExpertPool()
+    original_empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda *args, **kwargs: original_empty(*args, **{**kwargs, "device": "cpu"}))
+
+    pool.allocate([binding])
+
+    assert pool.copy_ready is native_runtime.event
+    assert pool.replay_h2d_bytes == sum(
+        layout.total_bytes for layout in binding.host_store.full_layout.fields.values()
+    )
 
 
 def test_classified_lrc_observes_and_counts_failures_per_pool(monkeypatch):

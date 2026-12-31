@@ -470,6 +470,31 @@ def test_tp_odd_descriptor_masks_graph_and_tp_padding(
     manager.eager_coordinator.update_graph.assert_called_once_with(binding, 4)
 
 
+def test_full_pool_decode_prefetch_preserves_original_graph_ids(
+    expert_factory, manager_factory, native_runtime, monkeypatch
+):
+    layer, _ = expert_factory()
+    manager = manager_factory(layer)
+    binding = layer._expert_offload_binding
+    binding.host_store.convert_to_native_layout(binding.adapter, "cpu")
+    binding.device = SimpleNamespace(type="npu")
+    manager.full_pool.decode_prefetch = True
+    monkeypatch.setattr(native_runtime.npu, "is_current_stream_capturing", lambda: True, raising=False)
+    monkeypatch.setattr(
+        "vllm_ascend.distributed.expert_transfer.expert_offload_manager.get_forward_context",
+        lambda: SimpleNamespace(is_padding=None),
+        raising=False,
+    )
+    ids = torch.tensor([[4, 5]])
+
+    _, physical, _, _ = binding.prepare(layer, ids, torch.ones(1, 2))
+
+    assert physical is ids
+    assert manager.full_pool.owners[0] is binding
+    assert manager.get_comm.call_args.args[-1] == binding.num_experts
+    native_runtime.npu._launch_host_func.assert_not_called()
+
+
 @pytest.mark.parametrize("mode", ["graph", "eager"])
 def test_graph_and_eager_decode_copy_stream_selection(expert_factory, manager_factory, native_runtime, mode):
     layer, _ = expert_factory()

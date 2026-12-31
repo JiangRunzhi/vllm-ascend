@@ -160,6 +160,28 @@ def test_substitution_band_and_stats_interval_are_typed_public_config():
         ExpertOffloadConfig(cache_stats_log_interval=-1)
 
 
+def test_full_pool_decode_prefetch_is_an_explicit_local_exact_route_experiment():
+    assert not ExpertOffloadConfig().full_pool_decode_prefetch_enabled
+    config = ExpertOffloadConfig(enabled=True, num_device_experts=72, full_pool_decode_prefetch_enabled=True)
+    assert config.full_pool_decode_prefetch_enabled
+    with pytest.raises(ValueError, match="requires expert offload"):
+        ExpertOffloadConfig(full_pool_decode_prefetch_enabled=True)
+    with pytest.raises(ValueError, match="requires local Host storage"):
+        ExpertOffloadConfig(
+            enabled=True,
+            num_device_experts=72,
+            host_storage={"mode": "global_sharded"},
+            full_pool_decode_prefetch_enabled=True,
+        )
+    with pytest.raises(ValueError, match="requires exact routing"):
+        ExpertOffloadConfig(
+            enabled=True,
+            num_device_experts=72,
+            resident_substitution=True,
+            full_pool_decode_prefetch_enabled=True,
+        )
+
+
 @pytest.mark.parametrize(
     "options", [{"enabled": True, "num_device_experts": 4}, {"enabled": "true", "num_device_experts": "4"}]
 )

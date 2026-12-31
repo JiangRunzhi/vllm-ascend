@@ -186,10 +186,15 @@ def manager_factory():
 def native_runtime(monkeypatch):
     calls: list[str | tuple[int, int]] = []
     allocations = []
+    native_allocations = []
+    native_freed = []
+    native_buffers = {}
     stream = Mock(npu_stream=123, synchronize=lambda: calls.append("sync"))
+    event = Mock()
     npu = SimpleNamespace(
         current_stream=lambda _: stream,
         Stream=Mock(return_value=stream),
+        Event=Mock(return_value=event),
         synchronize=lambda: calls.append("sync"),
         set_device=lambda _: None,
         stream=lambda _: nullcontext(),
@@ -214,13 +219,39 @@ def native_runtime(monkeypatch):
         ctypes.memmove(dst, src, size)
         return 0
 
+    def malloc_host(size):
+        buffer = ctypes.create_string_buffer(size)
+        pointer = ctypes.addressof(buffer)
+        native_buffers[pointer] = buffer
+        native_allocations.append(size)
+        return pointer, 0
+
+    def free_host(pointer):
+        native_buffers.pop(pointer, None)
+        native_freed.append(pointer)
+        return 0
+
     monkeypatch.setattr(torch, "empty", pinned_empty)
     monkeypatch.setattr(torch, "npu", npu, raising=False)
     monkeypatch.setattr(torch.Tensor, "is_pinned", lambda _: True)
     monkeypatch.setitem(sys.modules, "torch_npu", runtime)
-    monkeypatch.setitem(sys.modules, "acl", SimpleNamespace(rt=SimpleNamespace(memcpy=memcpy, memcpy_async=memcpy)))
+    monkeypatch.setitem(
+        sys.modules,
+        "acl",
+        SimpleNamespace(
+            rt=SimpleNamespace(memcpy=memcpy, memcpy_async=memcpy, malloc_host=malloc_host, free_host=free_host)
+        ),
+    )
     monkeypatch.setattr(
         "vllm_ascend.distributed.expert_transfer.expert_weight_transfer.torch",
         SimpleNamespace(device=lambda _: SimpleNamespace(type="npu"), npu=npu, uint8=torch.uint8),
     )
-    return SimpleNamespace(calls=calls, allocations=allocations, stream=stream, npu=npu)
+    return SimpleNamespace(
+        calls=calls,
+        allocations=allocations,
+        native_allocations=native_allocations,
+        native_freed=native_freed,
+        stream=stream,
+        event=event,
+        npu=npu,
+    )

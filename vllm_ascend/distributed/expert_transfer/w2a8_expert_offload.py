@@ -578,6 +578,11 @@ class W2A8FullExpertPool(FullExpertPool):
             name: max(binding.host_store.full_layout.fields[name].total_bytes for binding in self.bindings)
             for name in self.bindings[0].host_store.full_layout.fields
         }
+        self.replay_h2d_bytes = sum(
+            layout.total_bytes
+            for binding in self.bindings
+            for layout in binding.host_store.full_layout.fields.values()
+        )
         device = self.bindings[0].device
         self.buffers = [
             {name: torch.empty(size, dtype=torch.uint8, device=device) for name, size in max_bytes.items()}
@@ -588,6 +593,7 @@ class W2A8FullExpertPool(FullExpertPool):
         self.tensors = self.buffers[0]
         if device.type == "npu":
             self.load_stream = torch.npu.Stream(device=device)
+            self.copy_ready = torch.npu.Event()
         self.owners = [None, None]
 
     def _view(self, binding, slot):
