@@ -1087,6 +1087,54 @@ def test_shared_experts_part2_applies_optional_gate(with_gate):
     torch.testing.assert_close(output, expected)
 
 
+def _make_direct_quant_linear(output):
+    layer = MagicMock()
+    layer.custom_op = None
+    layer.quant_method = SimpleNamespace(apply=MagicMock(return_value=output))
+    layer.tp_size = 1
+    layer.tp_rank = 0
+    layer.bias = None
+    layer.skip_bias_add = False
+    layer.return_bias = True
+    layer.gather_output = False
+    layer.input_is_parallel = True
+    layer.reduce_results = False
+    return layer
+
+
+@pytest.mark.parametrize("input_kind", ["tuple", "prepared"])
+def test_shared_gate_up_accepts_prequantized_input_without_custom_op(input_kind):
+    expected = torch.randn(2, 8)
+    gate_up_proj = _make_direct_quant_linear(expected)
+    shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
+    shared_experts.layer = SimpleNamespace(gate_up_proj=gate_up_proj)
+    quantized = torch.ones(2, 4, dtype=torch.float8_e4m3fn)
+    scale = torch.ones(2, 1)
+    activation = (quantized, scale)
+    if input_kind == "prepared":
+        activation = PreparedLinearInput(quantized, scale, torch.bfloat16)
+
+    result = shared_experts.part1(activation)
+
+    assert result is expected
+    gate_up_proj.assert_not_called()
+    gate_up_proj.quant_method.apply.assert_called_once_with(gate_up_proj, activation, bias=None)
+
+
+def test_shared_down_accepts_prequantized_input_without_custom_op():
+    expected = torch.randn(2, 4)
+    down_proj = _make_direct_quant_linear(expected)
+    shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
+    shared_experts.layer = SimpleNamespace(down_proj=down_proj, expert_gate=None)
+    activation = (torch.ones(2, 4, dtype=torch.float8_e4m3fn), torch.ones(2, 1))
+
+    result = shared_experts.part2(torch.randn(2, 4), activation)
+
+    assert result is expected
+    down_proj.assert_not_called()
+    down_proj.quant_method.apply.assert_called_once_with(down_proj, activation, bias=None)
+
+
 def _make_quantized_situ_shared_experts(quant_type, gate_up_proj, down_proj):
     shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
     shared_experts.layer = SimpleNamespace(

@@ -187,8 +187,9 @@ def _load_dspark_model_with_target_quant(target_model, vllm_config):
     is_w2a8 = target_description.get("model_quant_type") == "W2A8"
     same_checkpoint = draft_model_config.model == vllm_config.model_config.model
     force_unquantized = same_checkpoint and is_w2a8
+    draft_architectures = getattr(draft_model_config, "architectures", None) or ()
     inherits_target_quant = (
-        same_checkpoint and "MistralLarge4DSparkModel" not in draft_model_config.architectures and not is_w2a8
+        same_checkpoint and "MistralLarge4DSparkModel" not in draft_architectures and not is_w2a8
     )
     spec_pp_support = resolve_spec_pp_support(vllm_config)
     original_draft_quantization = None
